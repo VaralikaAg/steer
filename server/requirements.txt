@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+sqlalchemy>=2
+httpx
+python-dotenv
+openai
+anthropic
+mcp
+pytest
+argon2-cffi
+psycopg[binary]
+email-validator

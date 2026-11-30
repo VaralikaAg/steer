@@ -1,0 +1,60 @@
+import { useEffect, useState } from 'react'
+import type uPlot from 'uplot'
+
+export type ThemeChoice = 'system' | 'light' | 'dark'
+export type Theme = 'light' | 'dark'
+
+const KEY = 'steer-theme'
+const media = matchMedia('(prefers-color-scheme: dark)')
+
+function readChoice(): ThemeChoice {
+  try {
+    const v = localStorage.getItem(KEY)
+    return v === 'light' || v === 'dark' ? v : 'system'
+  } catch {
+    return 'system' // storage blocked (private mode, sandboxed iframe)
+  }
+}
+
+const resolve = (c: ThemeChoice): Theme => (c === 'system' ? (media.matches ? 'dark' : 'light') : c)
+
+// One shared store so every useTheme() caller (toggle, charts) sees the same theme.
+let choice = readChoice()
+const listeners = new Set<() => void>()
+function apply() {
+  document.documentElement.dataset.theme = resolve(choice)
+  listeners.forEach((l) => l())
+}
+media.addEventListener('change', () => choice === 'system' && apply())
+
+export function setThemeChoice(next: ThemeChoice) {
+  choice = next
+  try {
+    if (next === 'system') localStorage.removeItem(KEY)
+    else localStorage.setItem(KEY, next)
+  } catch {
+    /* the choice still applies for this page view */
+  }
+  apply()
+}
+
+export function useTheme() {
+  const [, rerender] = useState(0)
+  useEffect(() => {
+    const l = () => rerender((n) => n + 1)
+    listeners.add(l)
+    return () => void listeners.delete(l)
+  }, [])
+  return { choice, theme: resolve(choice) }
+}
+
+/** A CSS custom property's value for the current theme (canvas charts can't use var()). */
+export const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+
+/** Recessive axis styling read from the current theme; call it when (re)creating a plot. */
+export const themedAxis = (): uPlot.Axis => ({
+  stroke: css('--muted'),
+  grid: { stroke: css('--rule'), width: 1 },
+  ticks: { show: false },
+  font: `12px 'Hanken Grotesk', system-ui, sans-serif`,
+})

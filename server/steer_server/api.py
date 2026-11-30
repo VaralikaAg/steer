@@ -1,0 +1,386 @@
+"""REST API for the dashboard. All routes are cookie-authenticated and role-checked per project."""
+import os
+from collections import defaultdict
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from . import auth, policy
+from .agents import runtime, suggestion_out
+from .agents.experimenter import probe_out
+from .bus import bus, commands_for, live_runs, send_to_run
+from .db import (ApiKey, Change, Journal, Metric, Param, Probe, Project, ProjectMember, Run, Suggestion,
+                 User, UserSession, get_db, now)
+
+router = APIRouter(prefix="/api")
+GPU_USD_PER_HOUR = float(os.getenv("STEER_GPU_USD_PER_HOUR", "0.35"))  # default: a T4 on demand
+
+
+def impact_by_run(db: Session, *where) -> dict[int, dict]:
+    """Per run: fixes that came from an agent (applied by it, or by a person from its suggestion), and the GPU
+    minutes they saved. Each fix counts as a restart avoided: without it, the run would have been killed and
+    restarted, throwing away the time trained so far. shortcut: probe overhead isn't subtracted."""
+    rows = db.execute(select(Change.run_id, Run.project_id, Change.created_at, Run.started_at)
+                      .join(Run, Run.id == Change.run_id).where((Change.author_agent.is_not(None)) | (Change.suggestion_id.is_not(None)), *where))
+    out: dict[int, dict] = {}
+    for run_id, project_id, at, started in rows:
+        out.setdefault(run_id, {"project_id": project_id, "fixes": 0, "gpu_minutes": 0.0})["fixes"] += 1
+        out[run_id]["gpu_minutes"] += max(0.0, (auth.aware(at) - auth.aware(started)).total_seconds() / 60)
+    return out
+
+
+def total_impact(per_run) -> dict:
+    minutes = sum(r["gpu_minutes"] for r in per_run)
+    return {"restarts_avoided": sum(r["fixes"] for r in per_run), "runs_rescued": len(per_run),
+            "gpu_minutes_saved": round(minutes, 1), "usd_saved": round(minutes / 60 * GPU_USD_PER_HOUR, 2),
+            "usd_per_gpu_hour": GPU_USD_PER_HOUR}
+
+
+# ---------- auth ----------
+
+class SignupIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=256)
+    name: str = Field(default="", max_length=120)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str = Field(max_length=256)
+
+
+def _user_out(u: User) -> dict:
+    return {"id": u.id, "email": u.email, "name": u.name}
+
+
+def _start_session(db: Session, user: User, request: Request, response: Response) -> None:
+    token = auth.create_session(db, user, request.headers.get("user-agent", ""))
+    response.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True,
+                        secure=auth.COOKIE_SECURE, samesite="lax", path="/")
+
+
+@router.post("/auth/signup", status_code=201)
+def signup(body: SignupIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    email = body.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "An account with this email already exists")
+    user = User(email=email, password_hash=auth.hash_password(body.password), name=body.name)
+    db.add(user)
+    db.commit()
+    _start_session(db, user, request, response)
+    return _user_out(user)
+
+
+@router.post("/auth/login")
+def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    email = body.email.lower()
+    auth.check_rate_limit(request.client.host if request.client else "?", email)
+    user = db.scalar(select(User).where(User.email == email))
+    if not auth.verify_password(user, body.password):
+        raise HTTPException(401, "Invalid email or password")
+    _start_session(db, user, request, response)
+    return _user_out(user)
+
+
+@router.post("/auth/logout", status_code=204)
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    token = request.cookies.get(auth.COOKIE)
+    if token:
+        s = db.scalar(select(UserSession).where(UserSession.token_hash == auth.sha256(token)))
+        if s:
+            db.delete(s)
+            db.commit()
+    response.delete_cookie(auth.COOKIE, path="/")
+
+
+@router.get("/auth/me")
+def me(user: User = Depends(auth.current_user)):
+    return _user_out(user)
+
+
+# ---------- projects, members, keys ----------
+
+class ProjectIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class MemberIn(BaseModel):
+    email: EmailStr
+    role: Literal["owner", "controller", "viewer"]
+
+
+@router.get("/projects")
+def list_projects(user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(Project, ProjectMember.role, func.count(Run.id), func.max(Run.started_at))
+        .join(ProjectMember, ProjectMember.project_id == Project.id)
+        .outerjoin(Run, Run.project_id == Project.id)
+        .where(ProjectMember.user_id == user.id)
+        .group_by(Project.id, ProjectMember.role)
+        .order_by(Project.created_at.desc())
+    ).all()
+    by_project = defaultdict(list)
+    for imp in impact_by_run(db, Run.project_id.in_([p.id for p, *_ in rows])).values():
+        by_project[imp["project_id"]].append(imp)
+    return [{"id": p.id, "name": p.name, "role": role, "run_count": n, "last_activity": last,
+             "impact": total_impact(by_project[p.id])} for p, role, n, last in rows]
+
+
+@router.post("/projects", status_code=201)
+def create_project(body: ProjectIn, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    p = Project(name=body.name, owner_id=user.id)
+    db.add(p)
+    db.flush()
+    db.add(ProjectMember(project_id=p.id, user_id=user.id, role="owner"))
+    db.commit()
+    return {"id": p.id, "name": p.name, "role": "owner", "run_count": 0, "last_activity": None,
+            "impact": total_impact([])}
+
+
+@router.get("/projects/{project_id}")
+def get_project(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    role = auth.require_role(db, user, project_id, "viewer")
+    p = db.get(Project, project_id)
+    return {"id": p.id, "name": p.name, "role": role,
+            "impact": total_impact(impact_by_run(db, Run.project_id == project_id).values())}
+
+
+@router.get("/projects/{project_id}/members")
+def list_members(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "viewer")
+    rows = db.execute(select(User, ProjectMember.role).join(ProjectMember, ProjectMember.user_id == User.id)
+                      .where(ProjectMember.project_id == project_id).order_by(User.email))
+    return [{"user_id": u.id, "email": u.email, "name": u.name, "role": role} for u, role in rows]
+
+
+@router.post("/projects/{project_id}/members", status_code=201)
+def add_member(project_id: int, body: MemberIn, user: User = Depends(auth.current_user),
+               db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    target = db.scalar(select(User).where(User.email == body.email.lower()))
+    if not target:
+        raise HTTPException(404, "No user with that email; they need to sign up first")
+    db.merge(ProjectMember(project_id=project_id, user_id=target.id, role=body.role))
+    db.commit()
+    return {"user_id": target.id, "email": target.email, "role": body.role}
+
+
+@router.get("/projects/{project_id}/keys")
+def list_keys(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    keys = db.scalars(select(ApiKey).where(ApiKey.project_id == project_id).order_by(ApiKey.id.desc()))
+    return [{"id": k.id, "prefix": k.prefix, "created_at": k.created_at, "last_used_at": k.last_used_at,
+             "revoked_at": k.revoked_at} for k in keys]
+
+
+@router.post("/projects/{project_id}/keys", status_code=201)
+def create_key(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    key, prefix, key_hash = auth.new_api_key()
+    k = ApiKey(project_id=project_id, prefix=prefix, key_hash=key_hash, created_by=user.id)
+    db.add(k)
+    db.commit()
+    return {"id": k.id, "prefix": prefix, "key": key}  # the only time the plaintext key is returned
+
+
+@router.delete("/projects/{project_id}/keys/{key_id}", status_code=204)
+def revoke_key(project_id: int, key_id: int, user: User = Depends(auth.current_user),
+               db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    k = db.get(ApiKey, key_id)
+    if not k or k.project_id != project_id:
+        raise HTTPException(404, "Key not found")
+    k.revoked_at = k.revoked_at or now()
+    db.commit()
+
+
+# ---------- runs ----------
+
+def _run_out(r: Run, impact: dict | None = None) -> dict:
+    return {"agent_fixes": impact["fixes"] if impact else 0,
+            "gpu_minutes_saved": round(impact["gpu_minutes"], 1) if impact else 0.0,"id": r.id, "project_id": r.project_id, "name": r.name, "status": r.status,
+            "model_family": r.model_family, "optimizer": r.optimizer, "gpu_info": r.gpu_info,
+            "current_step": r.current_step, "started_at": r.started_at, "ended_at": r.ended_at,
+            "live": r.id in live_runs}
+
+
+def _get_run(db: Session, user: User, run_id: int, minimum: str = "viewer") -> Run:
+    run = db.get(Run, run_id)
+    if not run:
+        raise HTTPException(404, "Run not found")
+    auth.require_role(db, user, run.project_id, minimum)
+    return run
+
+
+@router.get("/projects/{project_id}/runs")
+def list_runs(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "viewer")
+    runs = db.scalars(select(Run).where(Run.project_id == project_id).order_by(Run.started_at.desc()))
+    impact = impact_by_run(db, Run.project_id == project_id)
+    return [_run_out(r, impact.get(r.id)) for r in runs]
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id)
+    params = db.scalars(select(Param).where(Param.run_id == run_id).order_by(Param.name))
+    return {**_run_out(run, impact_by_run(db, Run.id == run_id).get(run_id)), "role": auth.role_in(db, user.id, run.project_id),
+            "policy": policy.load(run.policy).model_dump(),
+            "params": [{"name": p.name, "value": p.current_value, "schema": p.json_schema} for p in params]}
+
+
+@router.get("/runs/{run_id}/metrics")
+def get_metrics(run_id: int, after_step: int = -1, user: User = Depends(auth.current_user),
+                db: Session = Depends(get_db)):
+    """Returns {name: [[step, value], ...]}."""
+    _get_run(db, user, run_id)
+    rows = db.execute(select(Metric.name, Metric.step, Metric.value)
+                      .where(Metric.run_id == run_id, Metric.step > after_step)
+                      .order_by(Metric.name, Metric.step))
+    out: dict[str, list] = {}
+    for name, step, value in rows:
+        out.setdefault(name, []).append([step, value])
+    return out
+
+
+@router.get("/runs/{run_id}/changes")
+def get_changes(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    _get_run(db, user, run_id)
+    rows = db.execute(select(Change, User.email).outerjoin(User, User.id == Change.author_user_id)
+                      .where(Change.run_id == run_id).order_by(Change.step, Change.id))
+    return [{"id": c.id, "step": c.step, "param": c.param, "old_value": c.old_value,
+             "new_value": c.new_value, "author": email or c.author_agent, "created_at": c.created_at}
+            for c, email in rows]
+
+
+@router.get("/runs/{run_id}/journal")
+def get_journal(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    _get_run(db, user, run_id)
+    rows = db.scalars(select(Journal).where(Journal.run_id == run_id).order_by(Journal.id))
+    return [{"id": j.id, "step": j.step, "agent": j.agent, "kind": j.kind, "message": j.message,
+             "data": j.data, "created_at": j.created_at} for j in rows]
+
+
+class CommandIn(BaseModel):
+    type: Literal["set_param", "pause", "resume", "checkpoint"]
+    name: str | None = None
+    value: Any = None
+
+
+@router.post("/runs/{run_id}/commands", status_code=202)
+async def send_command(run_id: int, body: CommandIn, user: User = Depends(auth.current_user),
+                       db: Session = Depends(get_db)):
+    _get_run(db, user, run_id, "controller")
+    if body.type == "set_param" and not db.get(Param, (run_id, body.name or "")):
+        raise HTTPException(422, f"Unknown parameter {body.name!r}")
+    # the SDK validates the value against its schema
+    args = {"name": body.name, "value": body.value} if body.type == "set_param" else {}
+    if not await send_to_run(run_id, commands_for(body.type, args, author_user_id=user.id)):
+        raise HTTPException(409, "Run is not connected")
+    return {"queued": True}
+
+
+# ---------- agents ----------
+
+@router.put("/runs/{run_id}/policy")
+def set_policy(run_id: int, body: policy.Policy, user: User = Depends(auth.current_user),
+               db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id, "controller")
+    run.policy = body.model_dump()
+    db.commit()
+    bus.publish(run_id, {"type": "policy", "policy": run.policy})
+    return run.policy
+
+
+@router.post("/runs/{run_id}/ask", status_code=202)
+async def ask_doctor(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    _get_run(db, user, run_id, "controller")
+    if not await runtime.wake(run_id, "doctor", f"{user.email} asked for a check-up.", asked=True):
+        raise HTTPException(409, "Run is not connected")
+    return {"queued": True}
+
+
+class FixIn(BaseModel):
+    param: str
+    value: Any
+
+
+class ProbeIn(BaseModel):
+    fixes: list[FixIn] = Field(min_length=1, max_length=4)
+
+
+@router.post("/runs/{run_id}/probe", status_code=202)
+async def request_probe(run_id: int, body: ProbeIn, user: User = Depends(auth.current_user),
+                        db: Session = Depends(get_db)):
+    """Ask the Experimenter to race these values against the current settings (skipped if a probe is running)."""
+    _get_run(db, user, run_id, "controller")
+    for f in body.fixes:
+        if not db.get(Param, (run_id, f.param)):
+            raise HTTPException(422, f"Unknown parameter {f.param!r}")
+    fixes = [{"param": f.param, "value": f.value, "rationale": f"{user.email} asked to test it."} for f in body.fixes]
+    # agents outlive a dropped socket for a while, but a probe needs the training process
+    if run_id not in live_runs or not await runtime.wake(run_id, "experimenter", f"{user.email} asked for a probe.", fixes=fixes):
+        raise HTTPException(409, "Run is not connected")
+    return {"queued": True}
+
+
+@router.get("/runs/{run_id}/suggestions")
+def list_suggestions(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    _get_run(db, user, run_id)
+    return [suggestion_out(s) for s in db.scalars(select(Suggestion).where(Suggestion.run_id == run_id)
+                                                  .order_by(Suggestion.id.desc()))]
+
+
+@router.post("/runs/{run_id}/suggestions/{suggestion_id}/{decision}")
+async def resolve_suggestion(run_id: int, suggestion_id: int, decision: Literal["apply", "dismiss"],
+                             user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id, "controller")
+    s = db.get(Suggestion, suggestion_id)
+    if not s or s.run_id != run_id:
+        raise HTTPException(404, "Suggestion not found")
+    return await resolve(db, run, s, decision, user.id, author_user_id=user.id)
+
+
+async def resolve(db: Session, run: Run, s: Suggestion, decision: str, resolved_by: int | None, **author) -> dict:
+    """Apply or dismiss a pending suggestion (dashboard and phone buttons). `author` attributes the SDK command."""
+    # Claim it atomically first, so a phone tap and a dashboard click can't both apply it.
+    claimed = db.execute(update(Suggestion).where(Suggestion.id == s.id, Suggestion.status == "pending").values(
+        status="applied" if decision == "apply" else "dismissed", resolved_by=resolved_by, resolved_at=now()))
+    db.commit()
+    db.refresh(s)
+    if not claimed.rowcount:
+        raise HTTPException(409, f"Already {s.status}")
+    resolved = [s]
+    if decision == "apply":
+        resume = s.action == "set_param" and run.status == "paused"
+        if not await send_to_run(run.id, commands_for(s.action, s.args, resume, **author, suggestion_id=s.id)):
+            s.status, s.resolved_by, s.resolved_at = "pending", None, None
+            db.commit()
+            raise HTTPException(409, "Run is not connected")
+        # The agent's other open suggestions were alternatives to this one, or are now out of date.
+        others = db.scalars(select(Suggestion).where(Suggestion.run_id == run.id, Suggestion.agent == s.agent,
+                                                     Suggestion.status == "pending")).all()
+        for r in others:
+            r.status, r.resolved_by, r.resolved_at = "dismissed", resolved_by, now()
+        resolved += others
+    probes = []
+    for r in resolved:  # a dismissed probe card means that probe will never run
+        p = db.get(Probe, r.args.get("probe_id")) if r.action == "probe" and r.status == "dismissed" else None
+        if p and p.status == "pending":
+            p.status, p.results, p.finished_at = "failed", {"error": "Dismissed"}, now()
+            probes.append(p)
+    db.commit()
+    for r in resolved:
+        bus.publish(run.id, {"type": "suggestion", "suggestion": suggestion_out(r)})
+    for p in probes:
+        bus.publish(run.id, {"type": "probe", "probe": probe_out(p)})
+    return suggestion_out(s)
+
+
+@router.get("/runs/{run_id}/probes")
+def list_probes(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    _get_run(db, user, run_id)
+    return [probe_out(p) for p in db.scalars(select(Probe).where(Probe.run_id == run_id).order_by(Probe.id.desc()))]

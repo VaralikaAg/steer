@@ -1,0 +1,6 @@
+websockets
+pydantic>=2
+psutil
+nvidia-ml-py
+torch
+torchvision

@@ -1,0 +1,121 @@
+@import 'tailwindcss';
+
+/* Chart room by day, night watch by night. Signal orange marks interventions (any change to a run);
+   sea blue marks the agents. Contour lines are the loss landscape Steer navigates. */
+:root {
+  color-scheme: light;
+  --paper: #e9efed;
+  --surface: #f8fbfa;
+  --ink: #0f2a31;
+  --muted: #4d646a;
+  --faint: #7f9499;
+  --rule: #cbd8d5;
+  --contour: #b9cbc7;
+  --signal: #c94a12;
+  --sea: #1d5f86;
+  --ok: #23774a;
+  --warn: #9a5a06;
+  --bad: #b23a2a;
+  /* Categorical series (probe race branches), fixed order, validated for CVD separation on --surface. */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --series-5: #e87ba4;
+  --series-6: #008300;
+  --series-7: #6250d6;
+  --series-8: #e34948;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --paper: #0b1b20;
+  --surface: #10242a;
+  --ink: #e2ece8;
+  --muted: #93aaa9;
+  --faint: #62797c;
+  --rule: #1f3a40;
+  --contour: #1b3a41;
+  --signal: #ff7a3d;
+  --sea: #6cb4df;
+  --ok: #5cc48a;
+  --warn: #e5a54b;
+  --bad: #ef7f69;
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-6: #0ca30c;
+  --series-7: #9085e9;
+  --series-8: #e66767;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-rule: var(--rule);
+  --color-contour: var(--contour);
+  --color-signal: var(--signal);
+  --color-sea: var(--sea);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --font-sans: 'Hanken Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Bricolage Grotesque', 'Hanken Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', monospace;
+}
+
+body {
+  overflow-x: clip; /* full-bleed page headers use 100vw, which includes the scrollbar */
+  @apply bg-paper font-sans text-[15px] leading-normal text-ink antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Display type: headings and big readouts. Bricolage's optical sizes tighten it up at large sizes. */
+.font-display {
+  font-optical-sizing: auto;
+  letter-spacing: -0.02em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--signal) 28%, transparent);
+}
+
+/* Contours draw in once on mount. The resting state is fully drawn, so with animations off (reduced motion)
+   the map simply appears. `backwards` keeps each line hidden during its stagger delay. */
+.contour-draw {
+  stroke-dasharray: 1;
+  animation: contour-draw 0.6s cubic-bezier(0.3, 0.5, 0.2, 1) backwards;
+}
+.contour-fade {
+  animation: contour-fade 0.5s ease-out backwards;
+}
+@keyframes contour-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+@keyframes contour-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

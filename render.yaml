@@ -1,0 +1,37 @@
+# One Render web service: FastAPI API + WebSockets + the built dashboard on the same origin (session cookie covers all).
+# Database is Supabase Postgres (session pooler URL); Render's own disk is wiped on every deploy/restart.
+services:
+  - type: web
+    name: steer
+    runtime: python
+    region: singapore  # nearest Render region to Supabase ap-northeast-1 (Tokyo)
+    plan: free
+    buildCommand: pip install -r server/requirements.txt && cd web && npm ci && npm run build
+    # Trust Render's proxy for X-Forwarded-For, so the login rate limit sees real client IPs, not the proxy's.
+    startCommand: uvicorn steer_server.main:app --app-dir server --host 0.0.0.0 --port $PORT --forwarded-allow-ips '*'
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.7  # what the test suite runs on locally
+      - key: NODE_VERSION
+        value: 22.16.0  # vite 8 needs >= 20.19 / 22.12
+      - key: DATABASE_URL
+        sync: false  # Supabase → Connect → Session pooler URI
+      - key: STEER_DB_SCHEMA
+        value: steer
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: SECRET_KEY
+        generateValue: true  # signs the phone Approve/Veto links
+      - key: STEER_PUBLIC_URL
+        sync: false  # e.g. https://steer.onrender.com, for alert links and buttons
+      - key: STEER_LLM
+        value: groq:openai/gpt-oss-120b,anthropic:claude-sonnet-5-5
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: NTFY_TOPIC
+        sync: false  # optional; empty turns phone alerts off
