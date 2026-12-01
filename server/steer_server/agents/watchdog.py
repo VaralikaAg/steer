@@ -34,7 +34,7 @@ class Watchdog(Agent):
     @on("event")
     async def guardrail(self, msg, run):
         if msg.get("kind") == "guardrail":
-            await run.wake("doctor", f"The training process tripped its guardrail: {msg.get('message')}")
+            await run.wake("doctor", f"The training process tripped its guardrail: {msg.get('message')}", urgent=True)
 
     @on("metrics")
     async def trends(self, msg, run):
@@ -49,7 +49,7 @@ class Watchdog(Agent):
             reason = (f"The {name} curve is rising: the last {WINDOW} steps average {recent:.4g}, "
                       f"up from {before:.4g} in the {WINDOW} before.")
             await run.act(self.name, "pause", reason)
-            await run.wake("doctor", reason)
+            await run.wake("doctor", reason, urgent=True)
             return
         if len(values) >= 4 * WINDOW:
             recent, before = fmean(values[-2 * WINDOW:]), fmean(values[-4 * WINDOW:-2 * WINDOW])
