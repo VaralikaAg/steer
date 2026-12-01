@@ -48,6 +48,18 @@ def test_projects_are_private_and_roles_enforced(client, owner):
     assert client.post(f"/api/projects/{pid}/keys").status_code == 403
 
 
+def test_member_edge_cases(client, owner):
+    owner_email, pid, _ = owner
+    url = f"/api/projects/{pid}/members"
+    assert client.post(url, json={"email": "ghost@example.com", "role": "viewer"}).status_code == 404
+    assert client.post(url, json={"email": owner_email, "role": "viewer"}).status_code == 409  # last owner
+    other = signup(client, "co")
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    assert client.post(url, json={"email": other.upper(), "role": "owner"}).status_code == 201
+    assert client.post(url, json={"email": owner_email, "role": "viewer"}).status_code == 201  # another owner exists
+    assert sorted(m["role"] for m in client.get(url).json()) == ["owner", "viewer"]
+
+
 def _hello(ws, **extra):
     ws.send_json({"type": "hello", "name": "r1", "params": {"lr": {"value": 0.1, "schema": {"type": "number"}}},
                   **extra})
@@ -127,3 +139,73 @@ def test_viewer_cannot_command_or_others_watch(client, owner):
         client.post("/api/auth/login", json={"email": viewer, "password": "password123"})
         assert client.get(f"/api/runs/{run_id}").status_code == 200
         assert client.post(f"/api/runs/{run_id}/commands", json={"type": "pause"}).status_code == 403
+
+
+def test_remove_member(client, owner):
+    owner_email, pid, _ = owner
+    url = f"/api/projects/{pid}/members"
+    other = signup(client, "gone")
+    other_id = client.get("/api/auth/me").json()["id"]
+    assert client.delete(f"{url}/{other_id}").status_code == 404  # not a member: can't see the project
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    owner_id = client.get("/api/auth/me").json()["id"]
+    assert client.delete(f"{url}/{other_id}").status_code == 404  # not a member yet
+    client.post(url, json={"email": other, "role": "controller"})
+    assert client.delete(f"{url}/{owner_id}").status_code == 409  # last owner
+    client.post("/api/auth/login", json={"email": other, "password": "password123"})
+    assert client.delete(f"{url}/{owner_id}").status_code == 403  # controller can't remove
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    assert client.delete(f"{url}/{other_id}").status_code == 204
+    client.post("/api/auth/login", json={"email": other, "password": "password123"})
+    assert client.get(f"/api/projects/{pid}").status_code == 404  # access gone immediately
+
+
+def test_project_name_must_not_be_blank(client, owner):
+    assert client.post("/api/projects", json={"name": "   "}).status_code == 422
+    assert client.post("/api/projects", json={"name": " my run "}).status_code == 201
+
+
+def test_removed_member_dashboard_socket_closes(client, owner, monkeypatch):
+    monkeypatch.setattr(runtime, "agent_types", [])
+    owner_email, pid, key = owner
+    viewer = signup(client, "watcher")
+    viewer_id, viewer_cookie = client.get("/api/auth/me").json()["id"], client.cookies["steer_session"]
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    owner_cookie = client.cookies["steer_session"]
+    client.post(f"/api/projects/{pid}/members", json={"email": viewer, "role": "viewer"})
+
+    def as_(cookie):  # one client (one event loop for the bus); clear first so cookies don't pile up
+        client.cookies.clear()
+        client.cookies.set("steer_session", cookie)
+
+    with client.websocket_connect("/ws/run", headers={"Authorization": f"Bearer {key}"}) as run_ws:
+        run_id = _hello(run_ws)
+        as_(viewer_cookie)
+        with client.websocket_connect(f"/ws/dash/{run_id}") as dash:
+            as_(owner_cookie)
+            assert client.delete(f"/api/projects/{pid}/members/{viewer_id}").status_code == 204
+            with pytest.raises(WebSocketDisconnect):  # closed at once, no new data needed
+                dash.receive_json()
+
+
+def test_delete_project(client, owner, monkeypatch):
+    monkeypatch.setattr(runtime, "agent_types", [])
+    owner_email, pid, key = owner
+    member = signup(client, "member")
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    client.post(f"/api/projects/{pid}/members", json={"email": member, "role": "controller"})
+    with client.websocket_connect("/ws/run", headers={"Authorization": f"Bearer {key}"}) as run_ws:
+        run_id = _hello(run_ws)
+        assert client.delete(f"/api/projects/{pid}").status_code == 409  # live run still connected
+        run_ws.send_json({"type": "bye", "step": 1, "status": "finished"})
+        run_ws.receive()
+    client.post("/api/auth/login", json={"email": member, "password": "password123"})
+    assert client.delete(f"/api/projects/{pid}").status_code == 403  # controllers can't
+    client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+    assert client.delete(f"/api/projects/{pid}").status_code == 204
+    assert client.get(f"/api/projects/{pid}").status_code == 404
+    assert client.get(f"/api/runs/{run_id}").status_code == 404  # runs went with it
+    with pytest.raises(WebSocketDisconnect):  # its key is gone too
+        with client.websocket_connect("/ws/run", headers={"Authorization": f"Bearer {key}"}) as ws:
+            ws.receive_json()
+    assert client.delete(f"/api/projects/{pid}").status_code == 404  # deleting twice

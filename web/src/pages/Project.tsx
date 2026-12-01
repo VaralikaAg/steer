@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtTime, fmtUsd, fmtValue } from '../format'
-import type { ApiKey, Impact, Lesson, Member, NewApiKey, ProjectInfo, Role, Run } from '../types'
+import type { ApiKey, Impact, Lesson, Member, NewApiKey, ProjectInfo, Role, Run, User } from '../types'
 import {
   btn,
   btnPrimary,
@@ -118,7 +118,33 @@ export function ProjectPage({ id }: { id: string }) {
           <MembersSection projectId={id} />
         </div>
       )}
+      {project.data?.role === 'owner' && <DeleteProjectSection projectId={id} name={project.data.name} />}
     </div>
+  )
+}
+
+function DeleteProjectSection({ projectId, name }: { projectId: string; name: string }) {
+  const [error, setError] = useState<string>()
+  const remove = () => {
+    const typed = prompt(`This permanently deletes "${name}" with all its runs, metrics, keys and members.\nType the project name to confirm:`)
+    if (typed === null) return
+    if (typed.trim() !== name.trim()) return setError("The name didn't match, so nothing was deleted.")
+    setError(undefined)
+    api(`/api/projects/${projectId}`, 'DELETE').then(
+      () => (location.hash = '#/projects'),
+      (err: Error) => setError(err.message),
+    )
+  }
+
+  return (
+    <section className="mt-16 border-t border-rule pt-6">
+      <h2 className={sectionTitle}>Delete project</h2>
+      <p className="mt-1 text-sm text-muted">Removes every run, metric, key and member. This can't be undone.</p>
+      <button className={`${btn} mt-3 hover:text-bad`} onClick={remove}>
+        Delete project
+      </button>
+      <ErrorText>{error}</ErrorText>
+    </section>
   )
 }
 
@@ -311,6 +337,7 @@ const ROLE_HELP: Record<Role, string> = {
 
 function MembersSection({ projectId }: { projectId: string }) {
   const members = useApi<Member[]>(`/api/projects/${projectId}/members`)
+  const me = useApi<User>('/api/auth/me')
   const [email, setEmail] = useState('')
   const [role, setRole] = useState<Role>('controller')
   const [error, setError] = useState<string>()
@@ -323,6 +350,16 @@ function MembersSection({ projectId }: { projectId: string }) {
         setEmail('')
         members.reload()
       },
+      (err: Error) => setError(err.message),
+    )
+  }
+
+  const remove = (m: Member) => {
+    const self = m.user_id === me.data?.id
+    if (!confirm(self ? 'Remove yourself? You will lose access to this project.' : `Remove ${m.email} from this project?`)) return
+    setError(undefined)
+    api(`/api/projects/${projectId}/members/${m.user_id}`, 'DELETE').then(
+      () => (self ? (location.hash = '#/projects') : members.reload()),
       (err: Error) => setError(err.message),
     )
   }
@@ -354,11 +391,14 @@ function MembersSection({ projectId }: { projectId: string }) {
       <ul className="mt-4 divide-y divide-rule border-t border-ink/25">
         {members.data?.map((m) => (
           <li key={m.user_id} className="flex items-center justify-between gap-4 py-3">
-            <span className="min-w-0 truncate text-sm">{m.email}</span>
+            <span className="min-w-0 flex-1 truncate text-sm">{m.email}</span>
             <span className="text-right text-sm">
               <span className="capitalize">{m.role}</span>
               <span className="hidden text-xs text-muted sm:block">{ROLE_HELP[m.role]}</span>
             </span>
+            <button className={`${btnQuiet} hover:text-bad`} onClick={() => remove(m)} aria-label={`Remove ${m.email}`}>
+              Remove
+            </button>
           </li>
         ))}
       </ul>

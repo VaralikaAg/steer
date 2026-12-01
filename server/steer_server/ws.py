@@ -5,18 +5,22 @@ server -> SDK:  welcome, set_param, pause, resume, checkpoint, probe
 server -> dash: every SDK message after persistence, run status updates, and agent/suggestion/policy/probe messages
 """
 import asyncio
+import json
+import logging
 import math
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
+from sqlalchemy.exc import DataError
 
 from . import auth
 from .agents import runtime
 from .agents.experimenter import probe_out
-from .bus import bus, live_runs
+from .bus import KICKED, bus, live_runs, watchers
 from .db import Change, Journal, Metric, Param, Probe, Run, SessionLocal, now
 
 router = APIRouter()
+log = logging.getLogger("steer.ws")
 
 # Journal kinds that move the run's status.
 STATUS_FOR_EVENT = {"paused": "paused", "resumed": "running", "guardrail": "paused"}
@@ -25,19 +29,32 @@ STATUS_FOR_EVENT = {"paused": "paused", "resumed": "running", "guardrail": "paus
 def _hello(project_id: int, msg: dict) -> int:
     """Create the run, or reattach to it when the SDK reconnects with its run_id."""
     with SessionLocal() as db:
-        run = db.get(Run, msg["run_id"]) if msg.get("run_id") else None
+        run = db.get(Run, msg["run_id"]) if isinstance(msg.get("run_id"), int) else None
         if run is None or run.project_id != project_id:
+            # Lengths match the columns: SQLite ignores them, Postgres rejects the whole row.
             run = Run(project_id=project_id, name=str(msg.get("name") or "run")[:120],
-                      model_family=msg.get("model_family"), optimizer=msg.get("optimizer"),
+                      model_family=_short(msg.get("model_family")), optimizer=_short(msg.get("optimizer")),
                       gpu_info=msg.get("gpu_info"))
             db.add(run)
             db.flush()
         run.status = "running"
-        for name, p in (msg.get("params") or {}).items():
+        params = msg.get("params")
+        for name, p in (params.items() if isinstance(params, dict) else ()):
+            if not isinstance(p, dict) or len(name) > 120:  # shortcut: an over-long name isn't controllable
+                continue
             db.merge(Param(run_id=run.id, name=name, current_value=p.get("value"),
                            json_schema=p.get("schema") or {}))
         db.commit()
         return run.id
+
+
+def _loads(raw: str):
+    """NaN/Infinity become null: stored, they would break every JSON response that includes them."""
+    return json.loads(raw, parse_constant=lambda _: None)
+
+
+def _short(value, n: int = 120) -> str | None:
+    return None if value is None else str(value)[:n]
 
 
 def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None]:
@@ -48,18 +65,19 @@ def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None]:
         run = db.get(Run, run_id)
         run.current_step = max(run.current_step, step)
         if kind == "metrics":
-            # NaN/inf aren't valid JSON for browsers or storable; the guardrail event records them.
-            msg["points"] = [p for p in msg.get("points", []) if math.isfinite(float(p["value"]))]
+            # NaN/inf arrive as null (see _loads); the guardrail event records them.
+            msg["points"] = [p for p in msg.get("points", []) if isinstance(p.get("value"), (int, float))
+                             and math.isfinite(p["value"])]
             for p in msg["points"]:
                 db.add(Metric(run_id=run_id, step=int(p["step"]), name=str(p["name"])[:120], value=float(p["value"])))
         elif kind == "change_applied":
-            db.add(Change(run_id=run_id, step=step, param=msg["name"], old_value=msg.get("old"),
+            db.add(Change(run_id=run_id, step=step, param=str(msg["name"])[:120], old_value=msg.get("old"),
                           new_value=msg.get("new"), author_user_id=msg.get("author_user_id"),
                           author_agent=msg.get("author_agent"), suggestion_id=msg.get("suggestion_id")))
             if param := db.get(Param, (run_id, msg["name"])):
                 param.current_value = msg.get("new")
         elif kind == "event":
-            ev = msg.get("kind", "info")
+            ev = str(msg.get("kind") or "info")[:32]
             db.add(Journal(run_id=run_id, step=step, agent="sdk", kind=ev,
                            message=str(msg.get("message", ""))[:2000], data=msg.get("data")))
             status = STATUS_FOR_EVENT.get(ev)
@@ -107,8 +125,11 @@ async def run_socket(ws: WebSocket):
     await ws.accept()
     run_id = None
     try:
-        hello = await ws.receive_json()
-        if hello.get("type") != "hello":
+        try:
+            hello = _loads(await ws.receive_text())
+        except ValueError:
+            hello = None
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
             await ws.close(code=4400, reason="Expected hello")
             return
         run_id = await asyncio.to_thread(_hello, project_id, hello)
@@ -119,11 +140,17 @@ async def run_socket(ws: WebSocket):
         bus.publish(run_id, {"type": "status", "status": "running", "live": True})
         runtime.start(run_id)
         while True:
-            msg = await ws.receive_json()
-            if msg.get("type") == "hello":  # params registered after connecting
-                await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
+            raw = await ws.receive_text()
+            try:
+                msg = _loads(raw)
+                if msg.get("type") == "hello":  # params registered after connecting
+                    await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
+                    continue
+                status, probe = await asyncio.to_thread(_persist, run_id, msg)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError) as e:
+                # One malformed message (an old or buggy SDK) must not cut off the whole run: skip it.
+                log.warning("run %s: skipped a malformed message (%s: %s)", run_id, type(e).__name__, e)
                 continue
-            status, probe = await asyncio.to_thread(_persist, run_id, msg)
             bus.publish(run_id, msg)
             if probe:
                 bus.publish(run_id, {"type": "probe", "probe": probe})
@@ -150,11 +177,14 @@ async def dash_socket(ws: WebSocket, run_id: int):
         user = auth.user_from_token(db, ws.cookies.get(auth.COOKIE))
         run = db.get(Run, run_id)
         allowed = user and run and auth.role_in(db, user.id, run.project_id)
+        user_id, project_id = (user.id, run.project_id) if allowed else (None, None)
     await ws.accept()  # accept first: a close before accept reaches browsers as 1006, not 4403
     if not allowed:
         await ws.close(code=4403)
         return
     q = bus.subscribe(run_id)
+    watcher = (project_id, user_id)
+    watchers[watcher].add(q)
     # Forward bus messages; the receive task only exists to notice the browser going away.
     receiver = asyncio.create_task(ws.receive_text())
     try:
@@ -164,9 +194,16 @@ async def dash_socket(ws: WebSocket, run_id: int):
             if receiver in done:
                 getter.cancel()
                 break
-            await ws.send_json(getter.result())
+            msg = getter.result()
+            if msg is KICKED:  # removed from the project
+                await ws.close(code=4403)
+                break
+            await ws.send_json(msg)
     except WebSocketDisconnect:
         pass
     finally:
         receiver.cancel()
         bus.unsubscribe(run_id, q)
+        watchers[watcher].discard(q)
+        if not watchers[watcher]:
+            del watchers[watcher]

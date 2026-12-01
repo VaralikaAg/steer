@@ -32,6 +32,12 @@ def test_param_validation():
     assert p.schema == {"type": "number", "minimum": 1e-6, "maximum": 1e-2}
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_unbounded_float_param_rejects_nan_and_inf(bad):
+    with pytest.raises(Exception):  # it would poison the weights
+        Param("wd", 0.1).validate(bad)
+
+
 def test_dashboard_url():
     run, _ = make_run(server="https://steer.example.com/")
     run.conn.run_id = 7

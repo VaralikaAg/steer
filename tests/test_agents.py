@@ -34,6 +34,14 @@ def test_doctor_validates_fixes_against_param_schemas():
             validate({"diagnosis": "x", "fixes": [bad]}, params)
 
 
+
+def test_doctor_rejects_nan_for_an_unbounded_float():
+    params = {"wd": {"value": 0.1, "schema": {"type": "number"}}}  # no min/max: bounds can't catch NaN
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            validate({"diagnosis": "x", "fixes": [{"param": "wd", "value": bad}]}, params)
+
+
 def wait_for(fn, timeout=5.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

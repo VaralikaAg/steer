@@ -7,12 +7,15 @@ import { btnPrimary, ErrorText, input, Logo, ThemeToggle } from '../ui'
 export function LoginPage({ onAuth }: { onAuth: (user: User) => void }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login')
   const [form, setForm] = useState({ email: '', password: '', name: '' })
+  const [confirm, setConfirm] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
   const signup = mode === 'signup'
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
+    if (signup && form.password !== confirm) return setError("Passwords don't match.")
     setBusy(true)
     setError(undefined)
     const body = signup ? form : { email: form.email, password: form.password }
@@ -66,15 +69,40 @@ export function LoginPage({ onAuth }: { onAuth: (user: User) => void }) {
             </label>
             <label className="block text-sm font-medium">
               Password
-              <input
-                {...field('password')}
-                type="password"
-                autoComplete={signup ? 'new-password' : 'current-password'}
-                minLength={signup ? 8 : undefined}
-                required
-              />
+              <span className="relative block">
+                <input
+                  {...field('password')}
+                  className={`${input} mt-1.5 pr-16`}
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={signup ? 'new-password' : 'current-password'}
+                  minLength={signup ? 8 : undefined}
+                  required
+                />
+                <button
+                  type="button"
+                  className="absolute top-1/2 right-2 mt-[3px] -translate-y-1/2 rounded px-2 py-1 text-xs font-medium text-muted hover:text-ink"
+                  onClick={() => setShowPassword(!showPassword)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                >
+                  {showPassword ? 'Hide' : 'Show'}
+                </button>
+              </span>
               {signup && <span className="mt-1.5 block text-xs font-normal text-muted">At least 8 characters.</span>}
             </label>
+            {signup && (
+              <label className="block text-sm font-medium">
+                Confirm password
+                <input
+                  className={`${input} mt-1.5`}
+                  type={showPassword ? 'text' : 'password'}
+                  value={confirm}
+                  onChange={(e) => setConfirm(e.target.value)}
+                  autoComplete="new-password"
+                  required
+                />
+              </label>
+            )}
           </div>
           <ErrorText>{error}</ErrorText>
           <button className={`${btnPrimary} mt-7 w-full`} disabled={busy}>

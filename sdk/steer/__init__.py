@@ -53,6 +53,8 @@ class Param:
         if kind not in (int, float, bool, str):
             raise TypeError(f"steer.param {name!r}: default must be int, float, bool or str")
         bounds = {} if kind in (bool, str) else {"ge": min, "le": max}
+        if kind is float:
+            bounds["allow_inf_nan"] = False  # a NaN/inf value would poison the weights
         self._adapter = TypeAdapter(Annotated[kind, Field(**bounds)])
         self.name = name
         self.value = self._adapter.validate_python(default)

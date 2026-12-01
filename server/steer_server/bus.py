@@ -30,6 +30,19 @@ class EventBus:
 
 
 bus = EventBus()
+# (project_id, user_id) -> that user's open dashboard queues, so removing a member can close them at once.
+watchers: dict[tuple[int, int], set[asyncio.Queue]] = defaultdict(set)
+KICKED = {"type": "kicked"}  # never sent to the browser: the dashboard socket closes on it
+
+
+def kick(project_id: int, user_id: int) -> None:
+    """Call on the event loop (asyncio queues aren't thread-safe)."""
+    for q in watchers.pop((project_id, user_id), ()):
+        if q.full():
+            q.get_nowait()
+        q.put_nowait(KICKED)
+
+
 # run_id -> the SDK's live WebSocket
 live_runs: dict[int, WebSocket] = {}
 

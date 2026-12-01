@@ -7,12 +7,13 @@ autonomy  suggest: agents only suggest; every action waits for a person.
 """
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 SAFETY_ACTIONS = {"pause", "checkpoint"}
 
 
 class Policy(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)  # NaN bounds would be stored, then break every JSON response
     autonomy: Literal["suggest", "approve", "auto"] = "approve"
     bounds: dict[str, tuple[float | None, float | None]] = {}
     lr_may_increase: bool = False

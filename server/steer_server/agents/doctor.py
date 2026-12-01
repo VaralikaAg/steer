@@ -38,7 +38,8 @@ def _tool(param_names: list[str]) -> dict:
 def _adapter(schema: dict) -> TypeAdapter:
     kind = PY_TYPES.get(schema.get("type"), str)
     bounds = {"ge": schema.get("minimum"), "le": schema.get("maximum")} if kind in (int, float) else {}
-    return TypeAdapter(Annotated[kind, Field(strict=kind is not float, **bounds)])
+    finite = {"allow_inf_nan": False} if kind is float else {}  # an LLM's JSON can carry NaN
+    return TypeAdapter(Annotated[kind, Field(strict=kind is not float, **bounds, **finite)])
 
 
 def validate(args: dict, params: dict[str, dict]) -> tuple[str, list[dict]]:

@@ -1,17 +1,18 @@
 """REST API for the dashboard. All routes are cookie-authenticated and role-checked per project."""
+import math
 import os
 from collections import defaultdict
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import func, select, update
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from . import auth, policy
 from .agents import runtime, suggestion_out
 from .agents.experimenter import probe_out
-from .bus import bus, commands_for, live_runs, send_to_run
+from .bus import bus, commands_for, kick, live_runs, send_to_run
 from .db import (ApiKey, Change, Journal, Metric, Param, Probe, Project, ProjectMember, Run, Suggestion,
                  User, UserSession, get_db, now)
 
@@ -104,7 +105,7 @@ def me(user: User = Depends(auth.current_user)):
 # ---------- projects, members, keys ----------
 
 class ProjectIn(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=120, pattern=r"\S")  # not blank or only spaces
 
 
 class MemberIn(BaseModel):
@@ -148,6 +149,16 @@ def get_project(project_id: int, user: User = Depends(auth.current_user), db: Se
             "impact": total_impact(impact_by_run(db, Run.project_id == project_id).values())}
 
 
+@router.delete("/projects/{project_id}", status_code=204)
+def delete_project(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    run_ids = db.scalars(select(Run.id).where(Run.project_id == project_id)).all()
+    if any(r in live_runs for r in run_ids):
+        raise HTTPException(409, "Stop this project's live runs before deleting it")
+    db.execute(delete(Project).where(Project.id == project_id))  # the DB cascades runs, metrics, keys, members, lessons
+    db.commit()
+
+
 @router.get("/projects/{project_id}/members")
 def list_members(project_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
     auth.require_role(db, user, project_id, "viewer")
@@ -163,9 +174,31 @@ def add_member(project_id: int, body: MemberIn, user: User = Depends(auth.curren
     target = db.scalar(select(User).where(User.email == body.email.lower()))
     if not target:
         raise HTTPException(404, "No user with that email; they need to sign up first")
+    if body.role != "owner":
+        _keep_an_owner(db, project_id, target.id)
     db.merge(ProjectMember(project_id=project_id, user_id=target.id, role=body.role))
     db.commit()
     return {"user_id": target.id, "email": target.email, "role": body.role}
+
+
+def _keep_an_owner(db: Session, project_id: int, user_id: int) -> None:
+    """Refuse to demote or remove the project's last owner: nobody could manage keys or members after."""
+    owners = db.scalar(select(func.count()).where(ProjectMember.project_id == project_id, ProjectMember.role == "owner"))
+    if auth.role_in(db, user_id, project_id) == "owner" and owners == 1:
+        raise HTTPException(409, "A project needs at least one owner; make someone else owner first")
+
+
+@router.delete("/projects/{project_id}/members/{user_id}", status_code=204)
+async def remove_member(project_id: int, user_id: int, user: User = Depends(auth.current_user),
+                  db: Session = Depends(get_db)):
+    auth.require_role(db, user, project_id, "owner")
+    m = db.get(ProjectMember, (project_id, user_id))
+    if not m:
+        raise HTTPException(404, "Not a member of this project")
+    _keep_an_owner(db, project_id, user_id)
+    db.delete(m)
+    db.commit()
+    kick(project_id, user_id)  # close their open dashboards now
 
 
 @router.get("/projects/{project_id}/keys")
@@ -233,7 +266,7 @@ def get_run(run_id: int, user: User = Depends(auth.current_user), db: Session = 
 
 
 @router.get("/runs/{run_id}/metrics")
-def get_metrics(run_id: int, after_step: int = -1, user: User = Depends(auth.current_user),
+def get_metrics(run_id: int, after_step: Annotated[int, Query(ge=-1, le=2**62)] = -1, user: User = Depends(auth.current_user),
                 db: Session = Depends(get_db)):
     """Returns {name: [[step, value], ...]}."""
     _get_run(db, user, run_id)
@@ -264,10 +297,20 @@ def get_journal(run_id: int, user: User = Depends(auth.current_user), db: Sessio
              "data": j.data, "created_at": j.created_at} for j in rows]
 
 
+def _finite(v: Any) -> Any:
+    """Python's JSON parser accepts NaN/Infinity: they'd poison the model, and can't be sent back as JSON."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("must be a finite number")
+    return v
+
+
+ParamValue = Annotated[Any, AfterValidator(_finite)]
+
+
 class CommandIn(BaseModel):
     type: Literal["set_param", "pause", "resume", "checkpoint"]
     name: str | None = None
-    value: Any = None
+    value: ParamValue = None
 
 
 @router.post("/runs/{run_id}/commands", status_code=202)
@@ -289,6 +332,9 @@ async def send_command(run_id: int, body: CommandIn, user: User = Depends(auth.c
 def set_policy(run_id: int, body: policy.Policy, user: User = Depends(auth.current_user),
                db: Session = Depends(get_db)):
     run = _get_run(db, user, run_id, "controller")
+    for name, (lo, hi) in body.bounds.items():
+        if lo is not None and hi is not None and lo > hi:
+            raise HTTPException(422, f"Bounds for {name}: the minimum {lo:g} is above the maximum {hi:g}")
     run.policy = body.model_dump()
     db.commit()
     bus.publish(run_id, {"type": "policy", "policy": run.policy})
@@ -305,7 +351,7 @@ async def ask_doctor(run_id: int, user: User = Depends(auth.current_user), db: S
 
 class FixIn(BaseModel):
     param: str
-    value: Any
+    value: ParamValue
 
 
 class ProbeIn(BaseModel):
