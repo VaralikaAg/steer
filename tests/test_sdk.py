@@ -128,6 +128,26 @@ def test_spike_detection():
     run.finish("finished")
 
 
+def test_small_loss_noise_is_not_a_spike():
+    run, _ = make_run(model=None)
+    tripped = lambda: any(m.get("kind") == "guardrail" for m in run.conn.outbox)
+    for i in range(20):
+        run.step(i, {"loss": 2.3})
+    for i in range(20, 80):
+        run.step(i, {"loss": 0.07})
+    run.step(80, {"loss": 0.23})  # one hard batch late in training (the MNIST false alarm)
+    assert not tripped() and not run.paused
+    run.step(81, {"loss": 2.0})  # a real blow-up, back near the starting loss
+    assert tripped()
+    run.finish("finished")
+
+
+def test_probe_divergence_ignores_one_noisy_last_batch():
+    from steer import _branch_result
+    assert not _branch_result({}, [(i, 0.05) for i in range(99)] + [(99, 0.3)])["diverged"]
+    assert _branch_result({}, [(i, 0.05 + i * 0.01) for i in range(100)])["diverged"]
+
+
 def test_param_change_rebaselines_spike_check():
     run, _ = make_run(model=None)
     run.params["w_mse"] = Param("w_mse", 0.0, min=0, max=10)

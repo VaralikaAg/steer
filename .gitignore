@@ -10,3 +10,5 @@ web/dist/
 .DS_Store
 .venv/
 *.egg-info/
+sdk-dist/
+sdk/dist/

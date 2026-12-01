@@ -1,6 +1,6 @@
 [project]
 name = "steer-ml"
-version = "0.1.0"
+version = "0.1.1"
 description = "Live control of ML training runs"
 requires-python = ">=3.10"
 dependencies = ["websockets>=13", "pydantic>=2"]

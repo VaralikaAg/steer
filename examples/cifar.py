@@ -1,6 +1,6 @@
 """CIFAR-10 ResNet-18 under Steer. Change lr from the dashboard and watch the loss bend, or let the agents do it.
 
-    pip install "git+<repo-url>#subdirectory=sdk" torch torchvision datasets
+    pip install steer-ml torch torchvision datasets
     STEER_API_KEY=sk_... STEER_SERVER=http://localhost:8000 python examples/cifar.py
 
 CIFAR_MAX_LR=3.0 reproduces a classic bug (warming up to a far-too-high learning rate) for the agents to catch.

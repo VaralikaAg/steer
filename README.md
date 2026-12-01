@@ -30,6 +30,8 @@ On Colab, see `examples/cifar_colab.ipynb`. The server must be publicly reachabl
 
 ### Instrumenting your own loop
 
+Install the SDK anywhere you train (Colab, Kaggle, a terminal or a Slurm job) with `pip install steer-ml`.
+
 ```python
 import steer
 steer.init(model=model, optimizer=opt, scheduler=sched)       # reads STEER_API_KEY / STEER_SERVER
@@ -55,9 +57,9 @@ STEER_OVERRIDES='{"lr":0.001,"weight_decay":0.0005}' python train.py    # or: ..
 
 | Agent | Woken by | What it does |
 |---|---|---|
-| **Watchdog** | every metrics batch, SDK guardrail events | Rules, no model. If the mean of the last 100 loss points is 1.5× the 100 before, it pauses the run and wakes the Doctor. If the loss is flat (change under 0.5% across 400 points), it raises an alert and wakes the Doctor. When the SDK guardrail trips (NaN or spike; the SDK checkpoints and pauses), it wakes the Doctor. |
+| **Watchdog** | every metrics batch, SDK guardrail events | Rules, no model. If the mean of the last 100 loss points is 1.5× the 100 before, it pauses the run and wakes the Doctor. If the loss is flat (change under 0.5% across 400 points), it raises an alert and wakes the Doctor. When the SDK guardrail trips (NaN, or a loss above 3× the recent mean that also reaches a quarter of the run's starting loss; the SDK checkpoints and pauses), it wakes the Doctor. |
 | **Doctor** | Watchdog, or **Ask** on the dashboard | An LLM reads the curves, params, optimizer, recent journal and lessons from earlier runs. It calls `propose_fixes` with a diagnosis and up to 4 fixes. Fixes are checked against each param's schema; an invalid answer is retried once and never applied. Automatic wakes less than 200 steps apart are ignored. |
-| **Experimenter** | the Doctor proposing more than one fix | Probes the fixes: the current settings and each fix train for up to 100 steps from the same snapshot, then the run rewinds. The variant with the lowest mean loss over the second half of its branch wins and is applied through the policy. A branch counts as diverged if its loss goes non-finite or ends above 3× its start. |
+| **Experimenter** | the Doctor proposing more than one fix | Probes the fixes: the current settings and each fix train for up to 100 steps from the same snapshot, then the run rewinds. The variant with the lowest mean loss over the second half of its branch wins and is applied through the policy. A branch counts as diverged if its loss goes non-finite, or if the mean of its last tenth is above 3× the mean of its first tenth. |
 | **Scribe** | changes, probe results, metrics, run end | Writes a plain-language journal. Turns each numeric param change into a **lesson** by comparing 100 loss points before and after. Writes a post-mortem at run end, using an LLM if one is configured and a template otherwise. |
 
 The Doctor needs an LLM key. Without one, it says it's off and the other agents still work.

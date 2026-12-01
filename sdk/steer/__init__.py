@@ -39,6 +39,9 @@ __all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "Param"
 
 METRICS_FLUSH_SECONDS = 1.0
 SPIKE_WINDOW, SPIKE_MIN_POINTS = 50, 20
+# A spike must also reach this fraction of the run's starting loss: once the loss is small, one hard batch is
+# easily 3x the recent mean (0.07 -> 0.23 on MNIST) and that's noise, not a blow-up.
+SPIKE_FLOOR = 0.25
 LR_KEYS = ("lr", "initial_lr", "max_lr", "min_lr")
 
 
@@ -133,6 +136,7 @@ class _Run:
         self._points: list[dict] = []
         self._last_flush = time.monotonic()
         self._losses: deque[float] = deque(maxlen=SPIKE_WINDOW)
+        self._first_losses: list[float] = []  # the run's first SPIKE_MIN_POINTS losses, never cleared
         self._probe: dict | None = None
         self._offset = 0  # user steps consumed by probes; reported step = user step - offset
         url = server.rstrip("/").replace("http", "ws", 1) + "/ws/run"
@@ -337,8 +341,11 @@ class _Run:
     def _check_loss(self, loss: float) -> None:
         if not math.isfinite(loss):
             return self._trip(f"Loss is {loss}", loss)
-        window = self._losses
-        if len(window) >= SPIKE_MIN_POINTS and loss > self.spike_factor * (sum(window) / len(window)):
+        window, first = self._losses, self._first_losses
+        if len(first) < SPIKE_MIN_POINTS:
+            first.append(loss)
+        floor = SPIKE_FLOOR * sum(first) / len(first)
+        if len(window) >= SPIKE_MIN_POINTS and loss > max(self.spike_factor * (sum(window) / len(window)), floor):
             return self._trip(f"Loss spiked to {loss:.4g} (>{self.spike_factor}x the recent mean "
                               f"{sum(window) / len(window):.4g})", loss)
         window.append(loss)
@@ -412,7 +419,8 @@ class _Run:
 
 def _branch_result(params: dict, curve: list[tuple[int, float]]) -> dict:
     losses = [loss for _, loss in curve]
-    diverged = any(not math.isfinite(x) for x in losses) or bool(losses) and losses[-1] > 3 * losses[0]
+    k = max(1, len(losses) // 10)  # compare averages of the ends: single batches are too noisy
+    diverged = any(not math.isfinite(x) for x in losses) or bool(losses) and sum(losses[-k:]) > 3 * sum(losses[:k])
     tail = losses[len(losses) // 2:]
     finite = [[k, loss] for k, loss in curve if math.isfinite(loss)]
     return {"params": params, "score": None if diverged or not tail else sum(tail) / len(tail),
