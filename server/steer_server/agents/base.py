@@ -214,9 +214,10 @@ class RunContext:
                         h = self.history[p["name"]]
                         if (not h or p["step"] > h[-1][0]) and math.isfinite(p["value"]):
                             h.append((p["step"], p["value"]))
-                    self.step = max(self.step, int(msg.get("step") or 0))
                 elif kind == "status":
                     self.status = msg["status"]
+                if kind != "probe_metrics":  # those count branch steps from 0
+                    self.step = max(self.step, int(msg.get("step") or 0))
                 if kind in DISPATCHED:
                     self.dispatch(kind, msg)
         finally:

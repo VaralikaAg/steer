@@ -150,7 +150,7 @@ class _Run:
         return {"type": "hello", "run_id": run_id, "name": self.name,
                 "model_family": type(self.model).__name__ if self.model is not None else None,
                 "optimizer": type(self.optimizer).__name__ if self.optimizer is not None else None,
-                "gpu_info": _gpu_info(),
+                "gpu_info": _gpu_info(), "paused": self.paused,
                 "params": {n: {"value": p.value, "schema": p.schema} for n, p in self.params.items()}}
 
     def event(self, kind: str, message: str, **data) -> None:
@@ -447,22 +447,27 @@ def init(api_key: str | None = None, server: str | None = None, run_name: str | 
          checkpoint_dir: str = "checkpoints") -> None:
     """Connect this process to Steer. Pass model/optimizer/scheduler to enable checkpoints and lr control."""
     global _run
-    if _run is not None:
-        raise RuntimeError("steer.init() was already called in this process")
     api_key = api_key or os.getenv("STEER_API_KEY")
     if not api_key:
         raise ValueError("steer.init(): pass api_key= or set STEER_API_KEY")
+    if _run is not None:  # a notebook re-running its init cell after a failed or interrupted training cell
+        log.warning("steer: init() called again; closing run %s as crashed and starting a new one", _run.conn.run_id)
+        finish("crashed")
     _run = _Run(api_key=api_key, server=server or os.getenv("STEER_SERVER", "http://localhost:8000"),
                 run_name=run_name or time.strftime("run-%Y%m%d-%H%M%S"), model=model, optimizer=optimizer,
                 scheduler=scheduler, guardrails=guardrails, spike_factor=spike_factor,
                 checkpoint_dir=checkpoint_dir)
+    atexit.unregister(finish)  # a re-init must not stack hooks
     atexit.register(finish)
+    if getattr(sys.excepthook, "_steer", False):
+        return
     previous_hook = sys.excepthook
 
     def _crash_hook(*exc_info):
         finish("crashed")
         previous_hook(*exc_info)
 
+    _crash_hook._steer = True
     sys.excepthook = _crash_hook
 
 

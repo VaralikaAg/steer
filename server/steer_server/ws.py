@@ -26,7 +26,7 @@ log = logging.getLogger("steer.ws")
 STATUS_FOR_EVENT = {"paused": "paused", "resumed": "running", "guardrail": "paused"}
 
 
-def _hello(project_id: int, msg: dict) -> int:
+def _hello(project_id: int, msg: dict) -> tuple[int, str]:
     """Create the run, or reattach to it when the SDK reconnects with its run_id."""
     with SessionLocal() as db:
         run = db.get(Run, msg["run_id"]) if isinstance(msg.get("run_id"), int) else None
@@ -37,7 +37,7 @@ def _hello(project_id: int, msg: dict) -> int:
                       gpu_info=msg.get("gpu_info"))
             db.add(run)
             db.flush()
-        run.status = "running"
+        run.status = "paused" if msg.get("paused") else "running"  # an SDK reconnects from inside its pause loop
         params = msg.get("params")
         for name, p in (params.items() if isinstance(params, dict) else ()):
             if not isinstance(p, dict) or len(name) > 120:  # shortcut: an over-long name isn't controllable
@@ -45,7 +45,7 @@ def _hello(project_id: int, msg: dict) -> int:
             db.merge(Param(run_id=run.id, name=name, current_value=p.get("value"),
                            json_schema=p.get("schema") or {}))
         db.commit()
-        return run.id
+        return run.id, run.status
 
 
 def _loads(raw: str):
@@ -132,19 +132,20 @@ async def run_socket(ws: WebSocket):
         if not isinstance(hello, dict) or hello.get("type") != "hello":
             await ws.close(code=4400, reason="Expected hello")
             return
-        run_id = await asyncio.to_thread(_hello, project_id, hello)
-        if (old := live_runs.get(run_id)) is not None:  # a stale socket from before a reconnect
+        run_id, status = await asyncio.to_thread(_hello, project_id, hello)
+        old, live_runs[run_id] = live_runs.get(run_id), ws  # register first, so the old socket's cleanup skips
+        if old is not None:  # a stale socket from before a reconnect
             await old.close()
-        live_runs[run_id] = ws
         await ws.send_json({"type": "welcome", "run_id": run_id})
-        bus.publish(run_id, {"type": "status", "status": "running", "live": True})
+        bus.publish(run_id, {"type": "status", "status": status, "live": True})
         runtime.start(run_id)
         while True:
             raw = await ws.receive_text()
             try:
                 msg = _loads(raw)
                 if msg.get("type") == "hello":  # params registered after connecting
-                    await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
+                    _, status = await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
+                    bus.publish(run_id, {"type": "status", "status": status, "live": True})
                     continue
                 status, probe = await asyncio.to_thread(_persist, run_id, msg)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError) as e:

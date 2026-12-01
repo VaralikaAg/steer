@@ -115,8 +115,10 @@ class Doctor(Agent):
 
     @on("wake")
     async def diagnose(self, msg, run):
-        # Automatic wakes are dropped while busy or too soon after the last diagnosis; asking waits its turn.
-        if not msg.get("asked") and (self.lock.locked() or run.step - self.last_step < MIN_STEPS_BETWEEN):
+        # Automatic wakes are dropped while busy or too soon after the last diagnosis. Asking, and a run that was
+        # just paused (urgent: nobody else will resume it), wait their turn instead.
+        if not (msg.get("asked") or msg.get("urgent")) and (self.lock.locked()
+                                                            or run.step - self.last_step < MIN_STEPS_BETWEEN):
             return
         if not llm.configured():
             if msg.get("asked") or not self.said_off:
@@ -136,6 +138,8 @@ class Doctor(Agent):
             if len(fixes) > 1 and any(a.name == "experimenter" for a in run.agents):
                 # Several candidates: let the Experimenter test them from the current state instead of guessing.
                 return await run.wake("experimenter", diagnosis, fixes=fixes, diagnosis=diagnosis)
+            if not fixes and run.status == "paused":  # healthy, but stopped: don't leave it waiting silently
+                return await run.act(self.name, "resume", diagnosis)
             await run.apply_fixes(self.name, fixes)
 
     async def _ask(self, snap: dict, history: dict, trigger: str) -> tuple[str, list[dict]]:
