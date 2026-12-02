@@ -256,22 +256,19 @@ def list_runs(project_id: int, user: User = Depends(auth.current_user), db: Sess
     return [_run_out(r, impact.get(r.id)) for r in runs]
 
 
-@router.get("/runs/{run_id}")
-def get_run(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    run = _get_run(db, user, run_id)
-    params = db.scalars(select(Param).where(Param.run_id == run_id).order_by(Param.name))
-    return {**_run_out(run, impact_by_run(db, Run.id == run_id).get(run_id)), "role": auth.role_in(db, user.id, run.project_id),
+# Read helpers shared by these routes and the public share routes (share.py), so both return the same shapes.
+
+def run_detail(db: Session, run: Run, role: str | None) -> dict:
+    params = db.scalars(select(Param).where(Param.run_id == run.id).order_by(Param.name))
+    return {**_run_out(run, impact_by_run(db, Run.id == run.id).get(run.id)), "role": role,
             "policy": policy.load(run.policy).model_dump(),
             "params": [{"name": p.name, "value": p.current_value, "schema": p.json_schema} for p in params]}
 
 
-@router.get("/runs/{run_id}/metrics")
-def get_metrics(run_id: int, after_step: Annotated[int, Query(ge=-1, le=2**62)] = -1, user: User = Depends(auth.current_user),
-                db: Session = Depends(get_db)):
+def metrics_of(db: Session, run: Run, after_step: int) -> dict[str, list]:
     """Returns {name: [[step, value], ...]}."""
-    _get_run(db, user, run_id)
     rows = db.execute(select(Metric.name, Metric.step, Metric.value)
-                      .where(Metric.run_id == run_id, Metric.step > after_step)
+                      .where(Metric.run_id == run.id, Metric.step > after_step)
                       .order_by(Metric.name, Metric.step))
     out: dict[str, list] = {}
     for name, step, value in rows:
@@ -279,22 +276,52 @@ def get_metrics(run_id: int, after_step: Annotated[int, Query(ge=-1, le=2**62)] 
     return out
 
 
-@router.get("/runs/{run_id}/changes")
-def get_changes(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    _get_run(db, user, run_id)
+def changes_of(db: Session, run: Run) -> list[dict]:
     rows = db.execute(select(Change, User.email).outerjoin(User, User.id == Change.author_user_id)
-                      .where(Change.run_id == run_id).order_by(Change.step, Change.id))
+                      .where(Change.run_id == run.id).order_by(Change.step, Change.id))
     return [{"id": c.id, "step": c.step, "param": c.param, "old_value": c.old_value,
              "new_value": c.new_value, "author": email or c.author_agent, "created_at": c.created_at}
             for c, email in rows]
 
 
-@router.get("/runs/{run_id}/journal")
-def get_journal(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    _get_run(db, user, run_id)
-    rows = db.scalars(select(Journal).where(Journal.run_id == run_id).order_by(Journal.id))
+def journal_of(db: Session, run: Run) -> list[dict]:
+    rows = db.scalars(select(Journal).where(Journal.run_id == run.id).order_by(Journal.id))
     return [{"id": j.id, "step": j.step, "agent": j.agent, "kind": j.kind, "message": j.message,
              "data": j.data, "created_at": j.created_at} for j in rows]
+
+
+def suggestions_of(db: Session, run: Run) -> list[dict]:
+    return [suggestion_out(s) for s in db.scalars(select(Suggestion).where(Suggestion.run_id == run.id)
+                                                  .order_by(Suggestion.id.desc()))]
+
+
+def probes_of(db: Session, run: Run) -> list[dict]:
+    return [probe_out(p) for p in db.scalars(select(Probe).where(Probe.run_id == run.id).order_by(Probe.id.desc()))]
+
+
+AfterStep = Annotated[int, Query(ge=-1, le=2**62)]
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id)
+    return run_detail(db, run, auth.role_in(db, user.id, run.project_id))
+
+
+@router.get("/runs/{run_id}/metrics")
+def get_metrics(run_id: int, after_step: AfterStep = -1, user: User = Depends(auth.current_user),
+                db: Session = Depends(get_db)):
+    return metrics_of(db, _get_run(db, user, run_id), after_step)
+
+
+@router.get("/runs/{run_id}/changes")
+def get_changes(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    return changes_of(db, _get_run(db, user, run_id))
+
+
+@router.get("/runs/{run_id}/journal")
+def get_journal(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
+    return journal_of(db, _get_run(db, user, run_id))
 
 
 def _finite(v: Any) -> Any:
@@ -323,6 +350,30 @@ async def send_command(run_id: int, body: CommandIn, user: User = Depends(auth.c
     args = {"name": body.name, "value": body.value} if body.type == "set_param" else {}
     if not await send_to_run(run_id, commands_for(body.type, args, author_user_id=user.id)):
         raise HTTPException(409, "Run is not connected")
+    return {"queued": True}
+
+
+@router.post("/runs/{run_id}/changes/{change_id}/undo", status_code=202)
+async def undo_change(run_id: int, change_id: int, user: User = Depends(auth.current_user),
+                      db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id, "controller")
+    c = db.get(Change, change_id)
+    if not c or c.run_id != run_id:
+        raise HTTPException(404, "Change not found")
+    latest = db.scalar(select(func.max(Change.id)).where(Change.run_id == run_id, Change.param == c.param))
+    if latest != c.id:
+        raise HTTPException(409, f"A newer change to {c.param} exists; undo that one first")
+    # the SDK re-validates the old value and reports change_applied as usual
+    if not await send_to_run(run_id, commands_for("set_param", {"name": c.param, "value": c.old_value},
+                                                  author_user_id=user.id)):
+        raise HTTPException(409, "Run is not connected")
+    j = Journal(run_id=run_id, step=run.current_step, agent="steer", kind="undo", data={"change_id": c.id},
+                message=f"{user.email} undid change #{c.id}: {c.param} {c.new_value} → {c.old_value}")
+    db.add(j)
+    db.commit()
+    bus.publish(run_id, {"type": "agent", "entry": {
+        "id": j.id, "step": j.step, "agent": j.agent, "kind": j.kind, "message": j.message, "data": j.data,
+        "created_at": j.created_at.isoformat()}})
     return {"queued": True}
 
 
@@ -375,9 +426,7 @@ async def request_probe(run_id: int, body: ProbeIn, user: User = Depends(auth.cu
 
 @router.get("/runs/{run_id}/suggestions")
 def list_suggestions(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    _get_run(db, user, run_id)
-    return [suggestion_out(s) for s in db.scalars(select(Suggestion).where(Suggestion.run_id == run_id)
-                                                  .order_by(Suggestion.id.desc()))]
+    return suggestions_of(db, _get_run(db, user, run_id))
 
 
 @router.post("/runs/{run_id}/suggestions/{suggestion_id}/{decision}")
@@ -428,5 +477,4 @@ async def resolve(db: Session, run: Run, s: Suggestion, decision: str, resolved_
 
 @router.get("/runs/{run_id}/probes")
 def list_probes(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    _get_run(db, user, run_id)
-    return [probe_out(p) for p in db.scalars(select(Probe).where(Probe.run_id == run_id).order_by(Probe.id.desc()))]
+    return probes_of(db, _get_run(db, user, run_id))

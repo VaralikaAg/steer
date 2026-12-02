@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { api } from '../api'
+import { api, useApi } from '../api'
 import { Chart, type Marker } from '../Chart'
 import { fmtMinutes, fmtTime, fmtValue, parseDate } from '../format'
 import { lossPoints, mergeMetrics, orderMetricNames, type LiveCurves, type Metrics } from '../metrics'
@@ -14,6 +14,7 @@ import type {
   Probe,
   ProjectInfo,
   RunDetail,
+  ShareInfo,
   Suggestion,
   User,
 } from '../types'
@@ -23,7 +24,9 @@ import { btn, btnPrimary, btnQuiet, CopyButton, Empty, ErrorText, input, PageHea
 
 type SendCommand = (cmd: Command) => Promise<void>
 
-export function RunPage({ id, user }: { id: string; user: User }) {
+/** `share` (a share-link token) shows the run read-only to anyone: no login, no live socket, no controls. */
+export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: User; share?: string; tab?: string }) {
+  const base = share ? `/api/share/${share}` : `/api/runs/${id}`
   const [run, setRun] = useState<RunDetail>()
   const [metrics, setMetrics] = useState<Metrics>({})
   const [changes, setChanges] = useState<Change[]>([])
@@ -51,12 +54,12 @@ export function RunPage({ id, user }: { id: string; user: User }) {
     // shortcut: a live event landing while journal/changes are being refetched can be dropped until the next reconnect; fine at hackathon event rates.
     const refresh = () =>
       Promise.all([
-        api<RunDetail>(`/api/runs/${id}`).then(setRun),
-        api<Change[]>(`/api/runs/${id}/changes`).then(setChanges),
-        api<JournalEntry[]>(`/api/runs/${id}/journal`).then(setJournal),
-        api<Suggestion[]>(`/api/runs/${id}/suggestions`).then(setSuggestions),
-        api<Probe[]>(`/api/runs/${id}/probes`).then(setProbes),
-        api<MetricsResponse>(`/api/runs/${id}/metrics?after_step=${lastStep.current}`).then(addMetrics),
+        api<RunDetail>(base).then(setRun),
+        api<Change[]>(`${base}/changes`).then(setChanges),
+        api<JournalEntry[]>(`${base}/journal`).then(setJournal),
+        api<Suggestion[]>(`${base}/suggestions`).then(setSuggestions),
+        api<Probe[]>(`${base}/probes`).then(setProbes),
+        api<MetricsResponse>(`${base}/metrics?after_step=${lastStep.current}`).then(addMetrics),
       ]).then(
         () => setError(undefined),
         (e: Error) => setError(e.message),
@@ -81,7 +84,7 @@ export function RunPage({ id, user }: { id: string; user: User }) {
           break
         }
         case 'change_applied': {
-          const author = msg.author_agent ?? (msg.author_user_id === user.id ? user.email : 'another user')
+          const author = msg.author_agent ?? (user && msg.author_user_id === user.id ? user.email : 'another user')
           setRun((r) => r && { ...r, params: r.params.map((p) => (p.name === msg.name ? { ...p, value: msg.new } : p)) })
           // Negative ids keep live rows' keys distinct from persisted ones until the next refresh.
           setChanges((c) => [
@@ -166,13 +169,13 @@ export function RunPage({ id, user }: { id: string; user: User }) {
     }
 
     refresh() // don't wait on the socket to show the page
-    connect()
+    if (!share) connect() // the live socket needs a login
     return () => {
       disposed = true
       clearTimeout(timer)
       ws?.close()
     }
-  }, [id, user])
+  }, [id, user, base, share])
 
   const markers = useMemo<Marker[]>(
     () => [
@@ -184,19 +187,24 @@ export function RunPage({ id, user }: { id: string; user: User }) {
   const [project, setProject] = useState<ProjectInfo>()
   const projectId = run?.project_id
   useEffect(() => {
-    if (projectId !== undefined) api<ProjectInfo>(`/api/projects/${projectId}`).then(setProject, () => undefined) // name is cosmetic
-  }, [projectId])
+    if (projectId !== undefined && !share) api<ProjectInfo>(`/api/projects/${projectId}`).then(setProject, () => undefined) // name is cosmetic
+  }, [projectId, share])
 
   if (!run) return error ? <ErrorText>{error}</ErrorText> : <p className="text-muted">Loading run…</p>
 
   const ended = run.status === 'finished' || run.status === 'crashed'
-  const blocked = ended
+  const blocked = share
+    ? 'This is a read-only shared view.'
+    : ended
     ? 'This run has ended.'
     : run.role === 'viewer'
       ? 'You have view-only access to this project.'
       : !run.live
         ? 'The run isn’t connected right now, so changes are off.'
         : undefined
+  const canShare = !share && run.role !== 'viewer'
+  // The tab lives in the URL (#/runs/7/activity) so refresh and shared links keep it; unknown or forbidden ones fall back.
+  const tab: Tab = urlTab === 'activity' || (urlTab === 'share' && canShare) ? urlTab : 'overview'
   const command: SendCommand = (cmd) => api(`/api/runs/${id}/commands`, 'POST', cmd)
   const [primary, ...rest] = orderMetricNames(Object.keys(metrics))
   const postmortem = ended ? journal.findLast((j) => j.agent === 'scribe' && j.kind === 'postmortem') : undefined
@@ -213,17 +221,24 @@ export function RunPage({ id, user }: { id: string; user: User }) {
     <div>
       <PageHeader
         seed={run.name}
-        crumbs={[
-          { label: 'Projects', href: '#/projects' },
-          { label: project?.name ?? 'Project', href: `#/projects/${run.project_id}` },
-          { label: run.name },
-        ]}
+        crumbs={
+          share
+            ? [{ label: 'Shared run' }]
+            : [
+                { label: 'Projects', href: '#/projects' },
+                { label: project?.name ?? 'Project', href: `#/projects/${run.project_id}` },
+                { label: run.name },
+              ]
+        }
         title={run.name}
-        aside={!ended && <Controls status={run.status} blocked={blocked} command={command} />}
+        aside={!ended && !share && <Controls status={run.status} blocked={blocked} command={command} />}
       >
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
           <Status status={run.status} live={run.live} />
-          {!socketUp && <span className="text-sm text-warn">Live updates dropped. Reconnecting…</span>}
+          {!socketUp && !share && <span className="text-sm text-warn">Live updates dropped. Reconnecting…</span>}
+          {run.share_expires_at && (
+            <span className="text-sm text-muted">Read-only link · expires {fmtTime(run.share_expires_at)}</span>
+          )}
         </div>
         <dl className="mt-8 flex flex-wrap items-end gap-x-10 gap-y-6">
           <Readout label="Step" value={run.current_step.toLocaleString()} big />
@@ -236,59 +251,106 @@ export function RunPage({ id, user }: { id: string; user: User }) {
         </dl>
       </PageHeader>
       <ErrorText>{error}</ErrorText>
-      {postmortem && <Postmortem entry={postmortem} />}
+      <Tabs
+        value={tab}
+        onChange={(t) => (location.hash = `#/${share ? 'share' : 'runs'}/${id}${t === 'overview' ? '' : `/${t}`}`)}
+        tabs={[
+          { value: 'overview', label: 'Overview' },
+          { value: 'activity', label: `Activity (${changes.length + journal.length})` },
+          ...(canShare ? [{ value: 'share' as const, label: 'Share' }] : []),
+        ]}
+      />
 
-      <div className="grid items-start gap-x-10 gap-y-12 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <div className="min-w-0 space-y-6">
-          <section aria-label="Metrics" className={`${panel} p-4 sm:p-6`}>
-            {!primary ? (
-              <Empty>No metrics yet. They appear once the training script calls steer.step().</Empty>
-            ) : (
-              <>
-                <Chart title={primary} data={metrics[primary]} markers={markers} height={300} clip />
-                {rest.length > 0 && (
-                  <div className="mt-6 grid gap-x-8 gap-y-6 border-t border-rule pt-6 md:grid-cols-2">
-                    {rest.map((name) => (
-                      <Chart key={name} title={name} data={metrics[name]} markers={markers} height={140} labels={false} />
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-          </section>
-          <ProbeRace probes={probes} live={probeCurves} />
+      {tab === 'overview' && postmortem && <Postmortem entry={postmortem} />}
+      {tab === 'overview' && (
+        <div className="grid items-start gap-x-10 gap-y-12 lg:grid-cols-[minmax(0,1fr)_320px]">
+          <div className="min-w-0 space-y-6">
+            <section aria-label="Metrics" className={`${panel} p-4 sm:p-6`}>
+              {!primary ? (
+                <Empty>No metrics yet. They appear once the training script calls steer.step().</Empty>
+              ) : (
+                <>
+                  <Chart title={primary} data={metrics[primary]} markers={markers} height={300} clip />
+                  {rest.length > 0 && (
+                    <div className="mt-6 grid gap-x-8 gap-y-6 border-t border-rule pt-6 md:grid-cols-2">
+                      {rest.map((name) => (
+                        <Chart key={name} title={name} data={metrics[name]} markers={markers} height={140} labels={false} />
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+            <ProbeRace probes={probes} live={probeCurves} />
+          </div>
+
+          <aside className="space-y-12">
+            <CrewPanel run={run} suggestions={suggestions} journal={journal} probes={probes} live={probeCurves} blocked={blocked} />
+            <section aria-label="Parameters">
+              <h2 className={sectionTitle}>Parameters</h2>
+              <p className="mt-1 text-sm text-muted">{blocked ?? 'Changes apply at the next training step.'}</p>
+              <div className="mt-4 border-b border-rule">
+                {run.params.length === 0 && <Empty>This run didn’t register any parameters.</Empty>}
+                {run.params.map((p) => (
+                  // Keyed by value: a confirmed change remounts the row, closing the editor.
+                  <ParamRow
+                    key={`${p.name}=${JSON.stringify(p.value)}`}
+                    param={p}
+                    last={changes.findLast((c) => c.param === p.name)}
+                    disabled={!!blocked}
+                    command={command}
+                  />
+                ))}
+              </div>
+            </section>
+            {!share && (ended || run.status === 'disconnected') && run.params.length > 0 && <RerunPanel params={run.params} />}
+          </aside>
         </div>
+      )}
 
-        <aside className="space-y-12">
-          <CrewPanel run={run} suggestions={suggestions} journal={journal} probes={probes} live={probeCurves} blocked={blocked} />
-          <section aria-label="Parameters">
-            <h2 className={sectionTitle}>Parameters</h2>
-            <p className="mt-1 text-sm text-muted">{blocked ?? 'Changes apply at the next training step.'}</p>
-            <div className="mt-4 border-b border-rule">
-              {run.params.length === 0 && <Empty>This run didn’t register any parameters.</Empty>}
-              {run.params.map((p) => (
-                // Keyed by value: a confirmed change remounts the row, closing the editor.
-                <ParamRow
-                  key={`${p.name}=${JSON.stringify(p.value)}`}
-                  param={p}
-                  last={changes.findLast((c) => c.param === p.name)}
-                  disabled={!!blocked}
-                  command={command}
-                />
-              ))}
-            </div>
-          </section>
-          {(ended || run.status === 'disconnected') && run.params.length > 0 && <RerunPanel params={run.params} />}
-        </aside>
-      </div>
-
-      <div className="mt-16 grid gap-x-10 gap-y-14 lg:grid-cols-2">
-        <RunJournal entries={journal.filter((j) => j.agent === 'scribe' && j.kind !== 'postmortem')} />
-        <AgentFeed entries={journal.filter((j) => j.agent !== 'sdk' && j.agent !== 'scribe')} />
-        <div className="lg:col-span-2">
-          <Timeline changes={changes} journal={journal.filter((j) => j.agent === 'sdk')} />
+      {tab === 'share' && (
+        <div className="max-w-xl">
+          <SharePanel runId={run.id} owner={run.role === 'owner'} />
         </div>
-      </div>
+      )}
+
+      {tab === 'activity' && (
+        <div className="grid gap-x-10 gap-y-14 lg:grid-cols-2">
+          <div className="lg:col-span-2">
+            <Timeline
+              changes={changes}
+              journal={journal.filter((j) => j.agent === 'sdk')}
+              undo={blocked ? undefined : (c) => api(`/api/runs/${id}/changes/${c.id}/undo`, 'POST')}
+            />
+          </div>
+          <AgentFeed entries={journal.filter((j) => j.agent !== 'sdk' && j.agent !== 'scribe')} />
+          <RunJournal entries={journal.filter((j) => j.agent === 'scribe' && j.kind !== 'postmortem')} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+type Tab = 'overview' | 'activity' | 'share'
+
+/** Splits the run page so charts and controls aren't buried under the logs. */
+function Tabs({ value, onChange, tabs }: { value: Tab; onChange: (t: Tab) => void; tabs: { value: Tab; label: string }[] }) {
+  return (
+    <div role="tablist" aria-label="Run sections" className="-mt-4 mb-8 flex gap-6 border-b border-rule">
+      {tabs.map((t) => (
+        <button
+          key={t.value}
+          type="button"
+          role="tab"
+          aria-selected={value === t.value}
+          onClick={() => onChange(t.value)}
+          className={`-mb-px border-b-2 pb-3 text-sm font-medium transition-colors ${
+            value === t.value ? 'border-ink text-ink' : 'border-transparent text-muted hover:text-ink'
+          }`}
+        >
+          {t.label}
+        </button>
+      ))}
     </div>
   )
 }
@@ -440,6 +502,80 @@ function rerunError({ schema }: Param, draft: string | boolean): string | undefi
   if (schema.maximum !== undefined && n > schema.maximum) return `At most ${fmtValue(schema.maximum)}`
 }
 
+const SHARE_DAYS = [
+  { value: '7', label: '7 days' },
+  { value: '30', label: '30 days' },
+  { value: '90', label: '90 days' },
+]
+
+/** Create a read-only link anyone can open without logging in. Owners also see and revoke the run's links. */
+function SharePanel({ runId, owner }: { runId: number; owner: boolean }) {
+  const [days, setDays] = useState('30')
+  const [made, setMade] = useState<{ url: string; expires_at: string }>()
+  const [error, setError] = useState<string>()
+  const [listKey, setListKey] = useState(0)
+  const create = () => {
+    setError(undefined)
+    api<{ url_path: string; expires_at: string }>(`/api/runs/${runId}/share`, 'POST', { days: Number(days) }).then(
+      (r) => {
+        setMade({ url: `${location.origin}${location.pathname}${r.url_path}`, expires_at: r.expires_at })
+        setListKey((k) => k + 1)
+      },
+      (e: Error) => setError(e.message),
+    )
+  }
+  return (
+    <section aria-label="Share">
+      <h2 className={sectionTitle}>Share</h2>
+      <p className="mt-1 text-sm text-muted">A read-only link anyone can open without an account. People's emails are hidden.</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Segmented label="Link expires after" value={days} options={SHARE_DAYS} onChange={setDays} />
+        <button className={btn} onClick={create}>
+          Create link
+        </button>
+      </div>
+      {made && (
+        <div className="mt-3 flex items-center gap-2 rounded-md border border-rule bg-paper py-1 pr-1 pl-3">
+          <code className="min-w-0 flex-1 truncate font-mono text-xs">{made.url}</code>
+          <CopyButton text={made.url} label="Copy link" />
+        </div>
+      )}
+      {made && <p className="mt-1.5 text-xs text-muted">Expires {fmtTime(made.expires_at)}. You won't see this link again.</p>}
+      <ErrorText>{error}</ErrorText>
+      {owner && <ShareList key={listKey} runId={runId} />}
+    </section>
+  )
+}
+
+function ShareList({ runId }: { runId: number }) {
+  const shares = useApi<ShareInfo[]>(`/api/runs/${runId}/shares`)
+  const [error, setError] = useState<string>()
+  const active = shares.data?.filter((s) => !s.revoked_at && new Date(s.expires_at) > new Date()) ?? []
+  const revoke = (s: ShareInfo) => {
+    if (!confirm('Revoke this link? Anyone using it will lose access.')) return
+    api(`/api/runs/${runId}/shares/${s.id}`, 'DELETE').then(shares.reload, (e: Error) => setError(e.message))
+  }
+  return (
+    <>
+      {active.length > 0 && (
+        <ul className="mt-4 divide-y divide-rule border-t border-rule">
+      {active.map((s) => (
+        <li key={s.id} className="flex items-center justify-between gap-3 py-2 text-xs text-muted">
+          <span className="min-w-0 truncate">
+            By {s.created_by ?? 'someone'}, expires {fmtTime(s.expires_at)}
+          </span>
+          <button className={`${btnQuiet} hover:text-bad`} onClick={() => revoke(s)}>
+            Revoke
+          </button>
+        </li>
+      ))}
+        </ul>
+      )}
+      <ErrorText>{error ?? shares.error}</ErrorText>
+    </>
+  )
+}
+
 /** A command that starts the script again with edited params, via the SDK's STEER_OVERRIDES env var. Steer can't
  * start the process itself, so the user runs it wherever the GPU is. */
 function RerunPanel({ params }: { params: Param[] }) {
@@ -523,7 +659,25 @@ function RerunPanel({ params }: { params: Param[] }) {
 const EVENT_MARK: Record<string, MarkKind> = { guardrail: 'bad', rejected: 'bad', paused: 'warn', resumed: 'ok' }
 
 /** Parameter changes and run events in one log, newest first. Changes carry the signal mark used on the charts. */
-function Timeline({ changes, journal }: { changes: Change[]; journal: JournalEntry[] }) {
+function Timeline({
+  changes,
+  journal,
+  undo,
+}: {
+  changes: Change[]
+  journal: JournalEntry[]
+  undo?: (c: Change) => Promise<unknown> // only when the user can control a live run
+}) {
+  const [error, setError] = useState<string>()
+  // Only the newest change to a param can be undone. Live rows (negative ids) aren't saved yet, so they can't.
+  const latest = new Map(changes.map((c) => [c.param, c]))
+  const onUndo = (c: Change) => {
+    if (!undo || !confirm(`Set ${c.param} back to ${fmtValue(c.old_value)}?`)) return
+    undo(c).then(
+      () => setError(undefined),
+      (e: Error) => setError(e.message),
+    )
+  }
   const rows = [
     ...changes.map((c) => ({
       key: `c${c.id}`,
@@ -534,6 +688,11 @@ function Timeline({ changes, journal }: { changes: Change[]; journal: JournalEnt
       text: (
         <>
           <span className="font-mono">{c.param}</span> changed from {fmtValue(c.old_value)} to {fmtValue(c.new_value)}
+          {undo && c.id > 0 && latest.get(c.param) === c && (
+            <button className={`${btnQuiet} ml-2 h-6`} onClick={() => onUndo(c)}>
+              Undo
+            </button>
+          )}
         </>
       ),
     })),
@@ -541,16 +700,19 @@ function Timeline({ changes, journal }: { changes: Change[]; journal: JournalEnt
   ].sort((a, b) => b.step - a.step || parseDate(b.at).getTime() - parseDate(a.at).getTime())
 
   return (
-    <Log
-      title="Timeline"
-      help="Parameter changes and training events, newest first."
-      empty="Nothing has happened yet. Changes and guardrail alerts will show up here."
-    >
-      {rows.map((r) => (
-        <LogRow key={r.key} step={r.step} who={<Who name={r.who} />} at={r.at} mark={r.mark}>
-          {r.text}
-        </LogRow>
-      ))}
-    </Log>
+    <>
+      <Log
+        title="Timeline"
+        help="Parameter changes and training events, newest first."
+        empty="Nothing has happened yet. Changes and guardrail alerts will show up here."
+      >
+        {rows.map((r) => (
+          <LogRow key={r.key} step={r.step} who={<Who name={r.who} />} at={r.at} mark={r.mark}>
+            {r.text}
+          </LogRow>
+        ))}
+      </Log>
+      <ErrorText>{error}</ErrorText>
+    </>
   )
 }

@@ -5,6 +5,8 @@ lesson once W loss points have arrived after it: outcome_delta compares the W po
 """
 import asyncio
 import logging
+import math
+import re
 from statistics import fmean
 
 from sqlalchemy import and_, or_, select
@@ -29,6 +31,27 @@ metrics, and end with one concrete recommendation for the next run. Use only the
 def _brief(text: str, n: int = 140) -> str:
     text = " ".join(text.split())
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+NUMBER = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?")  # unsigned: "-0.5" and "0.5" check alike
+
+
+def _numbers(text: str) -> list[tuple[float, int | None]]:
+    """Each number in `text` with the decimals it shows (None in scientific notation)."""
+    out = []
+    for t in NUMBER.findall(text):
+        plain = t.replace(",", "")
+        out.append((float(plain), None if "e" in plain.lower() else len(plain.partition(".")[2])))
+    return out
+
+
+def _numbers_ok(text: str, facts: list[str]) -> bool:
+    """Whether every number in `text` (bar counts 0-10) appears in `facts`, allowing rounding to the shown precision."""
+    known = [f for f, _ in _numbers("\n".join(facts))]
+    # Accepting round(fact, shown decimals) lets "0.031" stand for 0.0312 but still rejects 0.3 for 0.03 or 3.
+    return all(n <= 10 and n == int(n) or any(
+        math.isclose(n, f, rel_tol=1e-3, abs_tol=1e-12) or (d is not None and math.isclose(n, round(f, d), abs_tol=1e-12))
+        for f in known) for n, d in _numbers(text))
 
 
 def _numeric(v) -> bool:
@@ -176,14 +199,19 @@ class Scribe(Agent):
         snap = await asyncio.to_thread(run.snapshot)
         facts = self._facts(snap, msg["status"], run)
         text = None
-        if llm.configured():
-            events = [f"step {j['step']} [{j['agent']}/{j['kind']}] {_brief(j['message'])}" for j in snap["journal"]]
+        llm.PROJECT.set(snap["project_id"])  # this run's project keys first
+        if await asyncio.to_thread(llm.configured):
+            shown = facts + ["", "Recent events:"] + [
+                f"step {j['step']} [{j['agent']}/{j['kind']}] {_brief(j['message'])}" for j in snap["journal"]]
             try:
-                reply = await llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n".join(
-                    facts + ["", "Recent events:"] + events)}])
+                reply = await llm.chat([{"role": "system", "content": SYSTEM},
+                                        {"role": "user", "content": "\n".join(shown)}])
                 text = reply.text.strip() or None
             except Exception as e:  # the template below says the same facts
                 log.warning("scribe post-mortem LLM failed: %s", e)
+            if text and not _numbers_ok(text, shown):
+                log.warning("scribe post-mortem LLM stated numbers not in the facts, using the template: %s", text)
+                text = None
         text = text or self._template(snap, msg["status"], run, loss)
         words = text.split()
         if len(words) > MAX_WORDS:
@@ -196,6 +224,8 @@ class Scribe(Agent):
         lines += metric_summary(run.history) or ["No metrics were logged."]
         lines += [f"Change at step {c['step']:,}: {c['param']} {fmt(c['old'])} → {fmt(c['new'])} by {c['by']}"
                   for c in snap["changes"]] or ["No parameters were changed."]
+        if snap["params"]:
+            lines.append("Final settings: " + ", ".join(f"{k} {fmt(p['value'])}" for k, p in snap["params"].items()))
         return lines + self.lines
 
     def _template(self, snap: dict, status: str, run, loss: str | None) -> str:

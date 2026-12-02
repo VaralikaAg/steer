@@ -19,11 +19,11 @@ function useHash() {
 }
 
 export default function App() {
-  // Routes: #/login, #/projects, #/projects/:id, #/runs/:id, #/compare/:projectId/:runId,runId
+  // Routes: #/login, #/projects, #/projects/:id, #/runs/:id, #/compare/:projectId/:runId,runId, #/share/:token (no login)
   const [page, id, extra] = useHash().replace(/^#\/?/, '').split('/')
   const [user, setUser] = useState<User>()
   const [error, setError] = useState<string>()
-  const needsUser = !user && page !== 'login'
+  const needsUser = !user && page !== 'login' && page !== 'share'
 
   useEffect(() => {
     if (!needsUser) return
@@ -41,6 +41,27 @@ export default function App() {
           location.hash = '#/projects'
         }}
       />
+    )
+  }
+  if (page === 'share' && id) {
+    return (
+      <div className="min-h-svh">
+        <header className="relative z-10">
+          <div className="mx-auto flex h-14 max-w-[1200px] items-center justify-between gap-4 px-4 sm:px-6">
+            <a href="#/login" className="-ml-1 flex items-center gap-2 rounded-md px-1 font-display text-xl font-semibold">
+              <Logo className="size-[22px]" />
+              Steer
+            </a>
+            <div className="flex items-center gap-3">
+              <span className="hidden text-sm text-muted sm:inline">Shared read-only view</span>
+              <ThemeToggle />
+            </div>
+          </div>
+        </header>
+        <main className="mx-auto max-w-[1200px] px-4 py-8 sm:px-6">
+          <RunPage key={id} id={id} share={id} tab={extra} />
+        </main>
+      </div>
     )
   }
   if (!user) {
@@ -79,7 +100,7 @@ export default function App() {
         {page === 'compare' && id && extra ? (
           <ComparePage key={`${id}/${extra}`} projectId={id} runIds={extra.split(',').map(Number).filter(Number.isInteger)} />
         ) : page === 'runs' && id ? (
-          <RunPage key={id} id={id} user={user} />
+          <RunPage key={id} id={id} user={user} tab={extra} />
         ) : page === 'projects' && id ? (
           <ProjectPage key={id} id={id} />
         ) : (

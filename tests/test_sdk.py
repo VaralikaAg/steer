@@ -246,3 +246,28 @@ def test_end_to_end_change_lr_and_pause(live_server):
         trainer.join(5)
         steer.finish()
     assert wait_for(lambda: web.get(f"/api/runs/{run['id']}").json()["status"] == "finished")
+
+
+def test_param_registered_during_the_handshake_still_reaches_the_server(live_server, monkeypatch):
+    """param() right after init() can land after the hello snapshot but before `connected` is set."""
+    web = httpx.Client(base_url=live_server)
+    web.post("/api/auth/signup", json={"email": "race@example.com", "password": "password123"})
+    pid = web.post("/api/projects", json={"name": "race"}).json()["id"]
+    key = web.post(f"/api/projects/{pid}/keys").json()["key"]
+    original, raced = _Run.hello, threading.Event()
+
+    def hello(self, run_id):
+        msg = original(self, run_id)
+        if not raced.is_set():  # first handshake: register a param in exactly that window
+            raced.set()
+            wait_for(lambda: steer._run is self)
+            steer.param("lr", 0.1)
+        return msg
+
+    monkeypatch.setattr(_Run, "hello", hello)
+    steer.init(api_key=key, server=live_server, run_name="race", model=torch.nn.Linear(2, 1))
+    try:
+        run = wait_for(lambda: (r := web.get(f"/api/projects/{pid}/runs").json()) and r[0]["live"] and r[0])
+        wait_for(lambda: [p["name"] for p in web.get(f"/api/runs/{run['id']}").json()["params"]] == ["lr"], timeout=5)
+    finally:
+        steer.finish()

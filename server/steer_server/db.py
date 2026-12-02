@@ -155,6 +155,18 @@ class Probe(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ShareLink(Base):
+    """Public read-only link to one run. Only the token's hash is stored, like API keys."""
+    __tablename__ = "share_links"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Lesson(Base):
     """What fixed what, kept per project so later runs' Doctor can cite it."""
     __tablename__ = "lessons"
@@ -169,7 +181,23 @@ class Lesson(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./steer.db")
+class LlmKey(Base):
+    """A project's own AI provider key. Stored Fernet-encrypted (llm.fernet); only the last 4 characters are shown."""
+    __tablename__ = "llm_keys"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    base_url: Mapped[str] = mapped_column(String(500))
+    model: Mapped[str] = mapped_column(String(200))
+    key_encrypted: Mapped[str] = mapped_column(Text)
+    last4: Mapped[str] = mapped_column(String(4))
+    added_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+
+DATABASE_URL =os.getenv("DATABASE_URL", "sqlite:///./steer.db")
 # Supabase/Render hand out plain postgres URLs; SQLAlchemy would pick psycopg2 for those, we ship psycopg 3.
 for _prefix in ("postgresql://", "postgres://"):
     if DATABASE_URL.startswith(_prefix):

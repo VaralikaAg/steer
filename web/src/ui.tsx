@@ -97,12 +97,14 @@ export function PageHeader({
     <header className="relative isolate -mt-[5.5rem] mb-10 ml-[calc(50%-50vw)] w-screen border-b border-rule">
       <Contours
         seed={seed}
+        // The trail starts at half the width; below xl the title can reach that far, so only draw it at xl, where the title is capped.
+        trailClassName="max-xl:hidden"
         className="absolute inset-0 -z-10 size-full text-contour [mask-image:linear-gradient(to_right,transparent_4%,black_40%)]"
       />
       <div className="mx-auto max-w-[1200px] px-4 pt-[6.5rem] pb-9 sm:px-6 sm:pt-[7.5rem] sm:pb-11">
         {crumbs && <Crumbs items={crumbs} />}
         <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
-          <h1 className="min-w-0 font-display text-[36px] leading-[1.05] font-semibold break-words sm:text-[52px]">{title}</h1>
+          <h1 className="min-w-0 font-display text-[36px] leading-[1.05] font-semibold break-words sm:text-[52px] xl:max-w-[36rem]">{title}</h1>
           {aside}
         </div>
         {children}

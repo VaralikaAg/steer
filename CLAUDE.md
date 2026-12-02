@@ -30,6 +30,40 @@ Follow these instructions throughout this project.
   4. the expected impact.
 - Do not silently rewrite or replace an approved plan. Make planning-file changes in the planning directory only when needed and clearly report them.
 
+### 2a. Think before coding (answer all four before writing any code)
+
+1. **Is it necessary?** Does the user or the plan actually need this? If not, don't build it; name it in one line as skipped.
+2. **Is it the leanest version?** The smallest change that fully works: reuse existing helpers, patterns and components before adding new ones; no options, abstractions or config nobody asked for; no new dependency for a few lines.
+3. **Is it the best way?** Correct on edge cases, consistent with the codebase's structure, secure, and not slower than it needs to be. Between options of equal size, pick the one that's correct on edge cases.
+4. **How will it be tested?** Write the tests **alongside** the code, not after. Each fix or feature gets at least one test, and the test must be shown to **fail with the change undone** before it counts.
+
+Write the answers down briefly (in the plan or the reply) when the change is more than a few lines.
+
+### 2b. Standing instructions from the user (keep this list up to date)
+
+Whenever the user gives an instruction that applies beyond the current task, add it here in one line.
+
+- **Test at every step, not only at the end.** After each change, run the focused tests, then the full suite (`.venv/bin/python -m pytest -q tests/`). For UI changes, also run `cd web && npm run build && npm run lint`. Don't move on while anything is red.
+- **Tests must be strong.** Every bug found gets a regression test. Each test must be shown to fail with the fix undone (mutation check). Cover edge cases, not just the happy path: unregistered emails, the last owner, a removed member who is still connected, malformed or NaN input, expired or revoked tokens.
+- **Check end to end when it matters.** For features that cross the network (sockets, public links), also run a real server on a throwaway SQLite DB and drive it with the real SDK, not only `TestClient`. For UI changes, take before/after screenshots of the real page (Playwright in a scratch venv, never added to the project) and look at them. Restart the server after server edits: it doesn't auto-reload.
+- **Every page must work on phone, tablet and laptop.** For UI changes, check 390, 820 and 1440 px widths: no sideways scroll and no console errors.
+- **Page state that matters belongs in the URL** (e.g. the run tab, `#/runs/7/activity`), so reload, Back and shared links keep it.
+- **When asked to "start it", leave it running for the user** with a demo account and a live run to click through, and give the URLs.
+- **Keep the UI uncluttered and easy to navigate.** Group secondary content (logs, sharing) behind tabs or sections instead of stacking everything on one page. Hide controls a reader can't use (e.g. on a shared link) rather than showing them disabled.
+- **Keep checklists in `MarkdownFiles`.** Edge cases and test results go in a `.md` checklist (e.g. `Steer — Test Checklist.md`, `Steer — Sharing & Roles Edge Cases.md`). Tick each item only after it is verified.
+- **Prefer event-driven over polling.** Don't add timers or periodic checks when an event can trigger the work (e.g. kicked members are closed via `bus.kick`, not a 5-second poll).
+- **Explain, don't build, when asked.** If the user asks "how would you implement X" or says "don't build it", answer in text only (e.g. forgot password is explained, not built).
+- **Pull the latest `main` before starting new work.** `git fetch`, check overlap with uncommitted files, then `git stash` → `git pull --ff-only` → `git stash pop`. Run the full suite on the merged code, and port upstream fixes to new code that needs them (e.g. `urgent=True` on every Watchdog pause).
+- **Test with the real thing.** Integrations are tested against the real library (W&B offline, a tiny Lightning/HF trainer, a 2-process gloo DDP run, a fake OpenAI-compatible HTTP server), not mocks of it.
+- **Use parallel subagents for multi-feature work: one per task.** Give each one its own files; the primary agent merges the changes, checks for clobbered edits and runs the full checks.
+- **Planning docs:** write roadmaps and build plans as `.md` files in `MarkdownFiles`. Keep the business model and pricing out of them, and treat each feature separately.
+- **Product decisions already made:**
+  - Alerts are phone-only for now.
+  - Self-host vs cloud data location is a later step.
+  - Restart with fresh weights is only for live runs; finished runs keep "Re-run with changes".
+  - Any LLM provider key goes behind one shared provider base class.
+  - Give users a choice, with a recommended default, wherever more than one behaviour makes sense.
+
 ### 3. Understand before editing
 
 - Inspect the repository structure, relevant source files, configuration, and existing conventions before making changes.

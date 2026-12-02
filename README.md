@@ -2,7 +2,9 @@
 
 **Steer is an agent crew that lives inside your training run.** It watches the run, diagnoses problems, and runs its own short experiments from the current checkpoint. It applies the winning fix and remembers what worked, all within limits you set. You can write a new agent in about 20 lines.
 
-<!-- demo GIF: docs/demo.gif -->
+![Steer demo: live charts, a learning-rate change, then the Activity tab](docs/demo.gif)
+
+**New here?** The [60-second quickstart](docs/quickstart.md) gets a live run on your dashboard. Full docs live in [`docs/`](docs/index.md); preview them with `pip install mkdocs && mkdocs serve`.
 
 ![Architecture](docs/architecture.svg)
 
@@ -147,4 +149,9 @@ cd web && npm run build && npm run lint
 - The event bus and login rate limiter live in one process. Scaling out needs Postgres LISTEN/NOTIFY or Redis.
 - There's no `steer agent add` CLI. Plugins are loaded with `STEER_AGENTS`.
 - `steer mcp` logs in with email and password. There are no scoped MCP tokens.
-- Planned: multi-GPU broadcast, a cross-machine fork daemon, Lightning/HF callbacks, fleet-wide agents, shared community memory, and an RL-learned autopilot policy.
+- Multi-GPU is DDP only (rank 0 talks to Steer and broadcasts each command). Probes are off under DDP, and FSDP isn't supported yet. See [Big models](docs/big-models.md).
+- Planned: a cross-machine fork daemon, fleet-wide agents, shared community memory, and an RL-learned autopilot policy.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

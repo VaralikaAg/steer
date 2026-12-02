@@ -91,3 +91,29 @@ def test_sdk_reinit_closes_the_open_run_instead_of_raising(monkeypatch):
         assert sys.excepthook is hook  # hooks aren't stacked
     finally:
         steer.finish()
+
+
+def test_dead_network_pause_soon_after_another_wake_still_gets_a_diagnosis(client, owner, monkeypatch):
+    """Like the rising-loss case: the dead-network rule pauses, so its wake must be urgent or the run stays paused."""
+    _, _, key = owner
+    calls = []
+
+    async def fake_chat(messages, tools=None, tool_choice=None):
+        calls.append(messages)
+        return _propose(0.05)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(runtime, "agent_types", [Watchdog, Doctor])
+    cm, run_ws, run_id = _connect(client, key)
+    try:
+        learning = [{"step": s, "name": "acc", "value": 0.1 + s * 1e-3} for s in range(1, 401)]
+        run_ws.send_json({"type": "metrics", "step": 400, "points": _loss(range(1, 401), lambda s: 1.0) + learning})
+        wait_for(lambda: len(calls) == 1)  # flat loss: plateau wakes the Doctor
+        collapsed = [{"step": s, "name": "acc", "value": 0.1} for s in range(401, 501)]
+        run_ws.send_json({"type": "metrics", "step": 500, "points": _loss(range(401, 501), lambda s: 1.0) + collapsed})
+        assert run_ws.receive_json() == {"type": "pause", "author_agent": "watchdog"}
+        assert "acc hasn't improved" in _journal(client, run_id, "watchdog")[-1]["message"]
+        wait_for(lambda: len(calls) == 2, timeout=5)
+    finally:
+        cm.__exit__(None, None, None)

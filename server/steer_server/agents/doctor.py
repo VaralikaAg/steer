@@ -8,6 +8,7 @@ from typing import Annotated, Any
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .. import llm
+from ..db import Run, SessionLocal
 from .base import Agent, fmt, on
 
 MIN_STEPS_BETWEEN = 200  # automatic wakes closer together than this are ignored; asking always works
@@ -104,6 +105,11 @@ def prompt(snap: dict, history: dict, trigger: str) -> str:
     return "\n".join(lines)
 
 
+def _project_of(run_id: int) -> int:
+    with SessionLocal() as db:
+        return db.get(Run, run_id).project_id
+
+
 class Doctor(Agent):
     name = "doctor"
 
@@ -120,11 +126,12 @@ class Doctor(Agent):
         if not (msg.get("asked") or msg.get("urgent")) and (self.lock.locked()
                                                             or run.step - self.last_step < MIN_STEPS_BETWEEN):
             return
-        if not llm.configured():
+        llm.PROJECT.set(await asyncio.to_thread(_project_of, run.run_id))  # this run's project keys first
+        if not await asyncio.to_thread(llm.configured):
             if msg.get("asked") or not self.said_off:
                 self.said_off = True
-                await run.say(self.name, "I'm off: set GROQ_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY on the "
-                                         "server to turn me on.", kind="info")
+                await run.say(self.name, "I'm off: add a key under AI provider on the project page, or set "
+                                         "GROQ_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY on the server.", kind="info")
             return
         async with self.lock:
             self.last_step = run.step

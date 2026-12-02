@@ -23,6 +23,10 @@ services:
         value: "1"
       - key: SECRET_KEY
         generateValue: true  # signs the phone Approve/Veto links
+      - key: STEER_SECRET_KEY
+        generateValue: true  # encrypts projects' own AI provider keys; changing it makes saved keys unreadable
+      - key: STEER_BLOCK_PRIVATE_LLM_URLS
+        value: "1"  # hosted: AI provider URLs can't point at private or internal addresses (SSRF)
       - key: STEER_PUBLIC_URL
         sync: false  # e.g. https://steer.onrender.com, for alert links and buttons
       - key: STEER_LLM

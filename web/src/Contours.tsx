@@ -103,7 +103,20 @@ function landscape(seed: string, w: number, h: number, ringsWanted?: number) {
 const DRAW = 1.2
 const TRACE = 0.9
 
-export function Contours({ seed, rings, trail = true, className }: { seed: string; rings?: number; trail?: boolean; className?: string }) {
+export function Contours({
+  seed,
+  rings,
+  trail = true,
+  trailClassName,
+  className,
+}: {
+  seed: string
+  rings?: number
+  trail?: boolean
+  /** e.g. hide the trail at widths where it would cross the page title. */
+  trailClassName?: string
+  className?: string
+}) {
   const ref = useRef<SVGSVGElement>(null)
   const [size, setSize] = useState<[number, number]>()
   const maskId = useId()
@@ -167,7 +180,7 @@ export function Contours({ seed, rings, trail = true, className }: { seed: strin
             )}
           </g>
           {trail && end && (
-            <g stroke="var(--signal)" strokeLinecap="round" strokeLinejoin="round">
+            <g stroke="var(--signal)" strokeLinecap="round" strokeLinejoin="round" className={trailClassName}>
               {/* The dotted trail is revealed by a solid stroke drawing in underneath it as a mask. */}
               <mask id={maskId} maskUnits="userSpaceOnUse" x={0} y={0} width={size![0]} height={size![1]}>
                 <polyline

@@ -126,3 +126,42 @@ def test_postmortem_template_without_llm(client, owner, monkeypatch):
     text = pm["message"]
     assert text.startswith("Run 'r' finished at step 50.") and "ended at 0.4" in text
     assert "No parameters were changed." in text and "Next run:" in text and len(text.split()) <= 150
+
+
+def test_numbers_ok_checks_every_number_against_the_facts():
+    from steer_server.agents.scribe import _numbers_ok
+    facts = ["Change at step 1,200: lr 3 → 0.03 by doctor", "loss: started at 2.5, best 0.0312 at step 1,500",
+             "Probe: tried lr 0.0003"]
+    assert not _numbers_ok("lr was lowered to 0.3.", facts)
+    assert _numbers_ok("At step 1,200 lr went from 3 to 0.03 (after trying 3e-4); loss reached 0.031 at "
+                       "step 1500, down from -2.50.", facts)
+    assert _numbers_ok("Two changes and 3 fixes, then 10 more.", facts)
+    assert not _numbers_ok("loss fell 40% by step 2,000.", facts)
+
+
+def _run_with_change(client, key, monkeypatch, answer):
+    async def fake_chat(messages, tools=None, tool_choice=None):
+        return Reply(answer)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(runtime, "agent_types", [Scribe])
+    cm, run_ws, run_id = _connect(client, key)
+    run_ws.send_json({"type": "metrics", "step": 50, "points": _pts(1, 51, 1.0)})
+    run_ws.send_json({"type": "change_applied", "step": 50, "name": "lr", "old": 3.0, "new": 0.03})
+    wait_for(lambda: _scribe(client, run_id, "journal"))
+    run_ws.send_json({"type": "bye", "step": 50, "status": "finished"})
+    wait_for(lambda: client.get(f"/api/runs/{run_id}").json()["status"] == "finished")
+    cm.__exit__(None, None, None)
+    (pm,) = wait_for(lambda: _scribe(client, run_id, "postmortem"))
+    return pm["message"]
+
+
+def test_postmortem_with_a_wrong_number_falls_back_to_the_template(client, owner, monkeypatch):
+    text = _run_with_change(client, owner[2], monkeypatch, "lr was changed to 0.3 at step 50.")
+    assert text.startswith("Run 'r' finished at step 50.") and "Next run:" in text
+
+
+def test_postmortem_with_faithful_numbers_keeps_the_llm_text(client, owner, monkeypatch):
+    answer = "At step 50 lr was cut from 3 to 0.03; loss ended at 1.0."
+    assert _run_with_change(client, owner[2], monkeypatch, answer) == answer

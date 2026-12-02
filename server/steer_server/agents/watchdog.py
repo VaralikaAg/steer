@@ -51,6 +51,17 @@ class Watchdog(Agent):
             await run.act(self.name, "pause", reason)
             await run.wake("doctor", reason, urgent=True)
             return
+        acc = next((n for n in run.history if "acc" in n), None)
+        accs = [v for s, v in run.history[acc] if s > self.since] if acc else []
+        if len(accs) >= 4 * WINDOW:
+            recent, first = fmean(accs[-WINDOW:]), fmean(accs[:WINDOW])
+            margin = 0.01 if 0 <= min(accs) and max(accs) <= 1 else 1  # fraction vs percent scale
+            if recent <= first + margin and self._ready("dead", run.step):
+                reason = (f"{acc} hasn't improved: the last {WINDOW} steps average {recent:.3g}, "
+                          f"vs {first:.3g} in the first {WINDOW} after step {max(self.since, 0)}.")
+                await run.act(self.name, "pause", reason)
+                await run.wake("doctor", reason, urgent=True)
+                return
         if len(values) >= 4 * WINDOW:
             recent, before = fmean(values[-2 * WINDOW:]), fmean(values[-4 * WINDOW:-2 * WINDOW])
             gain = (before - recent) / abs(before) if before else 0.0

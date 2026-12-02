@@ -159,3 +159,33 @@ def test_diagnosis_survives_a_disconnect_mid_call(client, owner, monkeypatch):
     [s] = wait_for(lambda: client.get(f"/api/runs/{run_id}/suggestions").json())
     assert s["args"] == {"name": "lr", "value": 0.01} and s["status"] == "pending"
     assert "isn't connected" in _journal(client, run_id, "doctor")[-1]["message"]
+
+
+@pytest.mark.parametrize("chance", [0.1, 10.0])  # fraction and percent scale
+def test_watchdog_pauses_a_dead_network(client, owner, chance):
+    cm, run_ws, run_id = _connect(client, owner[2])
+    try:
+        points = [p for s in range(1, 401) for p in ({"step": s, "name": "loss", "value": 2.3 - s * 1e-4},
+                                                       {"step": s, "name": "val_acc", "value": chance})]
+        run_ws.send_json({"type": "metrics", "step": 400, "points": points})
+        assert run_ws.receive_json() == {"type": "pause", "author_agent": "watchdog"}
+        assert "val_acc hasn't improved" in _journal(client, run_id, "watchdog")[0]["message"]
+        wait_for(lambda: _journal(client, run_id, "doctor"))
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def test_watchdog_leaves_a_learning_network_running(client, owner):
+    cm, run_ws, run_id = _connect(client, owner[2])
+    try:
+        points = [p for s in range(1, 401) for p in ({"step": s, "name": "loss", "value": 2.3 - s * 1e-3},
+                                                       {"step": s, "name": "acc", "value": 0.1 + s * 1e-3})]
+        run_ws.send_json({"type": "metrics", "step": 400, "points": points})
+        # a later rising loss pauses the run, so the first pause proves the healthy batch didn't
+        rising = [{"step": s, "name": "loss", "value": 10.0} for s in range(401, 501)]
+        run_ws.send_json({"type": "metrics", "step": 500, "points": rising})
+        assert run_ws.receive_json() == {"type": "pause", "author_agent": "watchdog"}
+        [only] = _journal(client, run_id, "watchdog")
+        assert "loss curve is rising" in only["message"]
+    finally:
+        cm.__exit__(None, None, None)

@@ -209,3 +209,56 @@ def test_delete_project(client, owner, monkeypatch):
         with client.websocket_connect("/ws/run", headers={"Authorization": f"Bearer {key}"}) as ws:
             ws.receive_json()
     assert client.delete(f"/api/projects/{pid}").status_code == 404  # deleting twice
+
+
+def _apply_lr(run_ws, dash, old, new, step=1):
+    """The SDK reports an lr change; waiting for the dashboard copy means the Change row is persisted."""
+    run_ws.send_json({"type": "change_applied", "step": step, "name": "lr", "old": old, "new": new})
+    assert dash.receive_json()["type"] == "change_applied"
+
+
+def test_undo_sends_old_value_and_journals(client, owner, monkeypatch):
+    monkeypatch.setattr(runtime, "agent_types", [])
+    _, _, key = owner
+    with client.websocket_connect("/ws/run", headers={"Authorization": f"Bearer {key}"}) as run_ws:
+        run_id = _hello(run_ws)
+        with client.websocket_connect(f"/ws/dash/{run_id}") as dash:
+            _apply_lr(run_ws, dash, 0.1, 0.01)
+            change_id = client.get(f"/api/runs/{run_id}/changes").json()[0]["id"]
+            assert client.post(f"/api/runs/{run_id}/changes/{change_id}/undo").status_code == 202
+            cmd = run_ws.receive_json()
+            assert cmd["type"] == "set_param" and cmd["name"] == "lr" and cmd["value"] == 0.1 and cmd["author_user_id"]
+            entry = dash.receive_json()
+            assert entry["type"] == "agent" and entry["entry"]["kind"] == "undo"
+    undo = [j for j in client.get(f"/api/runs/{run_id}/journal").json() if j["kind"] == "undo"]
+    assert len(undo) == 1 and undo[0]["data"] == {"change_id": change_id}
+
+
+def test_undo_rules(client, owner, monkeypatch):
+    monkeypatch.setattr(runtime, "agent_types", [])
+    owner_email, pid, key = owner
+    hdr = {"Authorization": f"Bearer {key}"}
+    with client.websocket_connect("/ws/run", headers=hdr) as other_ws:
+        other_run = _hello(other_ws)
+        with client.websocket_connect(f"/ws/dash/{other_run}") as dash:
+            _apply_lr(other_ws, dash, 0.1, 0.5)
+    other_change = client.get(f"/api/runs/{other_run}/changes").json()[0]["id"]
+
+    with client.websocket_connect("/ws/run", headers=hdr) as run_ws:
+        run_id = _hello(run_ws)
+        with client.websocket_connect(f"/ws/dash/{run_id}") as dash:
+            _apply_lr(run_ws, dash, 0.1, 0.01)
+            _apply_lr(run_ws, dash, 0.01, 0.001, step=2)
+        older, newer = [c["id"] for c in client.get(f"/api/runs/{run_id}/changes").json()]
+        undo = lambda r, c: client.post(f"/api/runs/{r}/changes/{c}/undo")  # noqa: E731
+        assert undo(run_id, other_change).status_code == 404  # belongs to another run
+        r = undo(run_id, older)
+        assert r.status_code == 409 and "newer change to lr" in r.json()["detail"]
+        assert undo(other_run, other_change).json()["detail"] == "Run is not connected"
+
+        viewer = signup(client, "viewer")
+        client.post("/api/auth/login", json={"email": owner_email, "password": "password123"})
+        client.post(f"/api/projects/{pid}/members", json={"email": viewer, "role": "viewer"})
+        client.post("/api/auth/login", json={"email": viewer, "password": "password123"})
+        assert undo(run_id, newer).status_code == 403
+    assert not [j for j in client.get(f"/api/runs/{run_id}/journal").json() if j["kind"] == "undo"]

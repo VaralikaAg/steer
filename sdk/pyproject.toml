@@ -2,18 +2,29 @@
 name = "steer-ml"
 version = "0.1.1"
 description = "Live control of ML training runs"
+readme = {text = "Steer: an agent crew that lives inside your training run. Docs and quickstart: https://github.com/VaralikaAg/steer", content-type = "text/markdown"}
+license = "MIT"
+license-files = ["LICENSE"]  # a copy of the repo LICENSE: setuptools only packs files inside sdk/
 requires-python = ">=3.10"
 dependencies = ["websockets>=13", "pydantic>=2"]
+
+[project.urls]
+Homepage = "https://github.com/VaralikaAg/steer"
+Source = "https://github.com/VaralikaAg/steer"
+Issues = "https://github.com/VaralikaAg/steer/issues"
 
 [project.optional-dependencies]
 torch = ["torch"]
 mcp = ["mcp>=2", "httpx"]
+wandb = ["wandb"]
+lightning = ["lightning"]
+hf = ["transformers[torch]"]  # the Trainer needs accelerate
 
 [project.scripts]
 steer = "steer.__main__:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

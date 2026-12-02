@@ -9,6 +9,9 @@
 
 Training never depends on the server: if it is unreachable, Steer retries in the background.
 
+Multi-GPU (DDP): call steer.init() after torch.distributed.init_process_group() on every rank. Only rank 0 talks
+to Steer; each steer.step() broadcasts its commands so every rank applies them at the same step. See docs/big-models.md.
+
 OOM rescue: wrap the step in `with steer.oom_guard():` and register `steer.param("batch_size", ...)`; a CUDA
 out-of-memory error then skips that step and halves batch_size instead of killing the run.
 """
@@ -23,6 +26,7 @@ import os
 import queue
 import random
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -35,7 +39,9 @@ from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 log = logging.getLogger("steer")
-__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "Param"]
+__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "Param",
+           "attach_wandb", "SteerCallback", "SteerTrainerCallback"]
+_INTEGRATIONS = {"attach_wandb", "SteerCallback", "SteerTrainerCallback"}
 
 METRICS_FLUSH_SECONDS = 1.0
 SPIKE_WINDOW, SPIKE_MIN_POINTS = 50, 20
@@ -43,6 +49,7 @@ SPIKE_WINDOW, SPIKE_MIN_POINTS = 50, 20
 # easily 3x the recent mean (0.07 -> 0.23 on MNIST) and that's noise, not a blow-up.
 SPIKE_FLOOR = 0.25
 LR_KEYS = ("lr", "initial_lr", "max_lr", "min_lr")
+PROBE_SNAPSHOTS = ("cpu", "disk", "off")
 
 
 class Param:
@@ -91,11 +98,15 @@ class _Connection(threading.Thread):
             try:
                 with connect(self.url, additional_headers={"Authorization": f"Bearer {self.api_key}"},
                              open_timeout=10, close_timeout=2) as ws:
-                    ws.send(json.dumps(self.owner.hello(self.run_id)))
+                    hello = self.owner.hello(self.run_id)
+                    ws.send(json.dumps(hello))
                     first, self.run_id = self.run_id is None, json.loads(ws.recv(timeout=10))["run_id"]
                     if first:  # print(), not log: most scripts never configure logging, so log.info would be hidden
                         print(f"steer: watch this run live at {self.dashboard_url()}", file=sys.stderr, flush=True)
                     self.connected.set()
+                    # A param() during the handshake missed the hello and saw `connected` unset, so it didn't re-send.
+                    if self.owner.params.keys() != hello["params"].keys():
+                        self.send(self.owner.hello(self.run_id))
                     backoff = 1.0
                     log.info("steer: connected, run %s", self.run_id)
                     self._pump(ws)
@@ -126,9 +137,16 @@ class _Connection(threading.Thread):
 
 class _Run:
     def __init__(self, *, api_key: str, server: str, run_name: str, model, optimizer, scheduler,
-                 guardrails: bool, spike_factor: float, checkpoint_dir: str):
+                 guardrails: bool, spike_factor: float, checkpoint_dir: str, probe_snapshot: str = "cpu"):
+        if probe_snapshot not in PROBE_SNAPSHOTS:
+            raise ValueError(f"steer.init(): probe_snapshot must be one of {PROBE_SNAPSHOTS}, not {probe_snapshot!r}")
         self.name, self.model, self.optimizer, self.scheduler = run_name, model, optimizer, scheduler
-        self.guardrails, self.spike_factor = guardrails, spike_factor
+        self.probe_snapshot = probe_snapshot
+        # sys.modules, not import: a script that never imported torch.distributed can't be running DDP
+        dist = sys.modules.get("torch.distributed")
+        self._dist = dist if dist and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1 else None
+        self.rank = self._dist.get_rank() if self._dist else 0
+        self.guardrails, self.spike_factor = guardrails and self.rank == 0, spike_factor  # rank 0 decides pauses
         self.checkpoint_dir = Path(checkpoint_dir)
         self.params: dict[str, Param] = {}
         self.overrides_checked = False
@@ -143,7 +161,10 @@ class _Run:
         self._offset = 0  # user steps consumed by probes; reported step = user step - offset
         url = server.rstrip("/").replace("http", "ws", 1) + "/ws/run"
         self.conn = _Connection(self, url, api_key)
-        self.conn.start()
+        if self.rank == 0:
+            self.conn.start()
+        else:  # other DDP ranks never connect; whatever they would send is dropped
+            self.conn.outbox = deque(maxlen=0)
 
     # ----- messages -----
     def hello(self, run_id: int | None) -> dict:
@@ -177,7 +198,10 @@ class _Run:
             except (TypeError, ValueError):
                 log.warning("steer: metric %r is not a number; skipped", name)
         if self._probe is not None:
-            self._probe_step(step, values)
+            try:
+                self._probe_step(step, values)
+            except Exception as e:
+                self._abort_probe(e)
         else:
             self.step_num = step - self._offset
             self._points += [{"step": self.step_num, "name": n, "value": v} for n, v in values.items()]
@@ -185,20 +209,34 @@ class _Run:
                 self._check_loss(values["loss"])
         if time.monotonic() - self._last_flush >= METRICS_FLUSH_SECONDS:
             self.flush_metrics()
-        self._drain_commands()
-        while self.paused:
+        cmds = self._sync_commands(block=False)
+        while True:
+            for cmd in cmds:
+                self._handle(cmd)
+            if not self.paused:
+                return
             self.flush_metrics()
+            cmds = self._sync_commands(block=True)
+
+    def _sync_commands(self, block: bool) -> list[dict]:
+        """The pending commands. Under DDP, rank 0's commands and pause state, broadcast to every rank: each pass
+        through step()'s loop makes exactly one broadcast on every rank, and the loop exits on the same pass
+        everywhere because `paused` is shared, so the ranks can't fall out of step."""
+        cmds = []
+        if self.rank == 0:
             try:
-                self._handle(self.conn.commands.get(timeout=0.5))
+                if block:
+                    cmds.append(self.conn.commands.get(timeout=0.5))
+                while True:
+                    cmds.append(self.conn.commands.get_nowait())
             except queue.Empty:
                 pass
-
-    def _drain_commands(self) -> None:
-        while True:
-            try:
-                self._handle(self.conn.commands.get_nowait())
-            except queue.Empty:
-                return
+        if self._dist is None:
+            return cmds
+        box = [cmds, self.paused]
+        self._dist.broadcast_object_list(box, src=0)
+        cmds, self.paused = box  # rank 0's pause state: a guardrail trip there holds every rank
+        return cmds
 
     def _handle(self, cmd: dict) -> None:
         kind = cmd.get("type")
@@ -260,6 +298,10 @@ class _Run:
     def _start_probe(self, cmd: dict) -> None:
         steps, variants = cmd.get("steps"), cmd.get("variants") or []
         try:
+            if self.probe_snapshot == "off":
+                raise ValueError("probes are off for this run (steer.init(probe_snapshot=\"off\"))")
+            if self._dist is not None:
+                raise ValueError("probes aren't supported on multi-GPU (DDP) runs yet")
             if self.model is None or self.optimizer is None:
                 raise ValueError("probing needs model= and optimizer= in steer.init()")
             if self._probe is not None:
@@ -271,18 +313,15 @@ class _Run:
             variants = [{n: self.params[n].validate(x) for n, x in v.items()} for v in variants]
         except ValueError as e:  # pydantic's ValidationError is a ValueError
             msg = e.errors()[0]["msg"] if isinstance(e, ValidationError) else str(e)
+            self.event("rejected", f"Probe refused: {msg}", probe_id=cmd.get("probe_id"))
             return self.conn.send({"type": "probe_result", "probe_id": cmd.get("probe_id"),
                                    "step": self.step_num, "error": msg})
-        import torch
-
-        np = sys.modules.get("numpy")
-        snap = {"model": copy.deepcopy(self.model.state_dict()),
-                "optimizer": copy.deepcopy(self.optimizer.state_dict()),
-                "scheduler": copy.deepcopy(self.scheduler.state_dict()) if self.scheduler is not None else None,
-                "py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-                "np_rng": np.random.get_state() if np is not None else None,
-                "params": {n: p.value for n, p in self.params.items()}}
+        try:
+            snap = self._snapshot()
+        except Exception as e:  # e.g. disk full: refuse the probe, keep training
+            log.exception("steer: probe snapshot failed")
+            return self.conn.send({"type": "probe_result", "probe_id": cmd.get("probe_id"),
+                                   "step": self.step_num, "error": f"snapshot failed: {e}"})
         self._probe = {"id": cmd.get("probe_id"), "steps": steps, "variants": variants, "snap": snap,
                        "s0": self.step_num, "paused": self.paused, "deferred": [], "branches": [],
                        "points": [], "curve": [], "k": 0}
@@ -291,7 +330,47 @@ class _Run:
                         "steps": steps, "variants": variants})
         log.info("steer: probe %s started at step %s: %d variants x %d steps",
                  self._probe["id"], self.step_num, len(variants), steps)
-        self._begin_branch()
+        try:
+            self._begin_branch()
+        except Exception as e:
+            self._abort_probe(e)
+
+    def _snapshot(self) -> dict:
+        """Everything a probe rewinds, kept off the training device: CPU copies, or a temp file on disk."""
+        import torch
+
+        np = sys.modules.get("numpy")
+        state = {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
+                 "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
+                 "py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
+                 "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                 "np_rng": np.random.get_state() if np is not None else None,
+                 "params": {n: p.value for n, p in self.params.items()}}
+        if self.probe_snapshot == "cpu":
+            return _cpu_copy(state)
+        fd, path = tempfile.mkstemp(prefix="steer-probe-", suffix=".pt")
+        os.close(fd)
+        try:
+            torch.save(state, path)  # copies GPU tensors to the file one storage at a time
+        except BaseException:
+            os.unlink(path)
+            raise
+        return {"path": path}
+
+    @staticmethod
+    def _drop_snapshot(snap: dict) -> None:
+        if "path" in snap:
+            Path(snap["path"]).unlink(missing_ok=True)
+
+    def _abort_probe(self, err: Exception) -> None:
+        """A probe step failed: report it as a failed probe and free the snapshot. The model is left as it is."""
+        log.error("steer: probe failed (%s)", err, exc_info=err)
+        p, self._probe = self._probe, None
+        self._drop_snapshot(p["snap"])
+        self.paused = p["paused"]
+        self.conn.send({"type": "probe_result", "probe_id": p["id"], "step": p["s0"], "error": f"probe failed: {err}"})
+        for cmd in p["deferred"]:
+            self._handle(cmd)
 
     def _begin_branch(self) -> None:
         p = self._probe
@@ -303,6 +382,8 @@ class _Run:
     def _restore(self, snap: dict) -> None:
         import torch
 
+        if "path" in snap:  # our own file, so weights_only=False is safe (it also holds the numpy RNG state)
+            snap = torch.load(snap["path"], map_location="cpu", weights_only=False)
         self.model.load_state_dict(snap["model"])
         # load_state_dict may keep references to the tensors it's given, so never hand it the snapshot itself
         self.optimizer.load_state_dict(copy.deepcopy(snap["optimizer"]))
@@ -330,7 +411,10 @@ class _Run:
         p["branches"].append(_branch_result(p["variants"][len(p["branches"])], p["curve"]))
         if len(p["branches"]) < len(p["variants"]):
             return self._begin_branch()
-        self._restore(p["snap"])
+        try:
+            self._restore(p["snap"])
+        finally:
+            self._drop_snapshot(p["snap"])
         self._probe, self._offset, self.paused = None, step - p["s0"], p["paused"]
         scores = {i: b["score"] for i, b in enumerate(p["branches"]) if b["score"] is not None}
         winner = min(scores, key=scores.get, default=None)
@@ -388,6 +472,8 @@ class _Run:
         return True
 
     def checkpoint(self, announce: bool = True) -> Path | None:
+        if self.rank != 0:  # one copy per DDP run; the ranks hold the same weights
+            return None
         if self.model is None:
             if announce:
                 self.event("info", "Checkpoint skipped: pass model= to steer.init()")
@@ -411,12 +497,31 @@ class _Run:
 
     def finish(self, status: str) -> None:
         if (p := self._probe) is not None:  # the loop ended mid-probe: don't leave the model in a branch's state
-            self._restore(p["snap"])
             self._probe = None
+            try:
+                self._restore(p["snap"])
+            finally:
+                self._drop_snapshot(p["snap"])
         self.flush_metrics()
         self.conn.send({"type": "bye", "step": self.step_num, "status": status})
         self.conn.stopping.set()
-        self.conn.join(timeout=5)
+        if self.conn.ident is not None:  # never started on DDP ranks other than 0
+            self.conn.join(timeout=5)
+
+
+def _cpu_copy(x):
+    """A deep copy with every tensor on the CPU (state dicts keep their type and _metadata)."""
+    torch = sys.modules["torch"]
+    if isinstance(x, torch.Tensor):
+        return x.detach().to("cpu", copy=True)
+    if isinstance(x, dict):
+        out = type(x)((k, _cpu_copy(v)) for k, v in x.items())
+        if hasattr(x, "_metadata"):
+            out._metadata = copy.deepcopy(x._metadata)
+        return out
+    if isinstance(x, (list, tuple)):
+        return type(x)(_cpu_copy(v) for v in x)
+    return copy.deepcopy(x)
 
 
 def _branch_result(params: dict, curve: list[tuple[int, float]]) -> dict:
@@ -444,8 +549,10 @@ _run: _Run | None = None
 
 def init(api_key: str | None = None, server: str | None = None, run_name: str | None = None, *,
          model=None, optimizer=None, scheduler=None, guardrails: bool = True, spike_factor: float = 3.0,
-         checkpoint_dir: str = "checkpoints") -> None:
-    """Connect this process to Steer. Pass model/optimizer/scheduler to enable checkpoints and lr control."""
+         checkpoint_dir: str = "checkpoints", probe_snapshot: str = "cpu") -> None:
+    """Connect this process to Steer. Pass model/optimizer/scheduler to enable checkpoints and lr control.
+    probe_snapshot: where a probe keeps its rewind point: "cpu" (default), "disk" (a temp file) or "off" (no probes).
+    Under DDP, call this after torch.distributed.init_process_group() on every rank."""
     global _run
     api_key = api_key or os.getenv("STEER_API_KEY")
     if not api_key:
@@ -456,7 +563,7 @@ def init(api_key: str | None = None, server: str | None = None, run_name: str | 
     _run = _Run(api_key=api_key, server=server or os.getenv("STEER_SERVER", "http://localhost:8000"),
                 run_name=run_name or time.strftime("run-%Y%m%d-%H%M%S"), model=model, optimizer=optimizer,
                 scheduler=scheduler, guardrails=guardrails, spike_factor=spike_factor,
-                checkpoint_dir=checkpoint_dir)
+                checkpoint_dir=checkpoint_dir, probe_snapshot=probe_snapshot)
     atexit.unregister(finish)  # a re-init must not stack hooks
     atexit.register(finish)
     if getattr(sys.excepthook, "_steer", False):
@@ -550,3 +657,10 @@ def finish(status: str = "finished") -> None:
             run.finish(status)
         except Exception:
             log.exception("steer: error while finishing")
+
+
+def __getattr__(name: str):  # optional integrations: wandb/lightning/transformers load only when one is used
+    if name in _INTEGRATIONS:
+        from . import integrations
+        return getattr(integrations, name)
+    raise AttributeError(f"module 'steer' has no attribute {name!r}")

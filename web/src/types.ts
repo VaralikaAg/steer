@@ -38,6 +38,24 @@ export interface ApiKey {
   revoked_at: string | null
 }
 
+/** A project's own AI provider key as listed to owners: never the key itself, only its last 4 characters. */
+export interface LlmKey {
+  id: number
+  provider: string
+  base_url: string
+  model: string
+  last4: string
+  created_at: string
+  last_used_at: string | null
+  last_error: string | null
+}
+
+/** GET /api/projects/{id}/llm-keys: saved keys in the order they're tried, and each provider's base URL. */
+export interface LlmKeys {
+  providers: Record<string, string>
+  keys: LlmKey[]
+}
+
 export interface NewApiKey {
   id: number
   prefix: string
@@ -86,6 +104,8 @@ export interface RunDetail extends Run {
   role: Role
   params: Param[]
   policy: Policy
+  /** Only on a share link's view. */
+  share_expires_at?: string
 }
 
 /** An agent action waiting for a person (server/steer_server/agents/base.py). */
@@ -184,6 +204,15 @@ export type DashMsg =
   | { type: 'probe_started'; probe_id: number; step: number; steps: number; variants: Probe['variants'] }
   | { type: 'probe_metrics'; probe_id: number; branch: number; points: { step: number; name: string; value: number }[] }
   | { type: 'probe_result'; probe_id: number; step: number; branches?: ProbeBranch[]; winner?: number | null; error?: string }
+
+/** A run's share link as listed to owners (the token itself is shown only once, on creation). */
+export interface ShareInfo {
+  id: number
+  created_at: string
+  expires_at: string
+  revoked_at: string | null
+  created_by: string | null
+}
 
 export interface Member {
   user_id: number

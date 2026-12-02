@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from . import api, memory, notify, ws  # noqa: E402
+from . import api, llm_keys, memory, notify, share, ws  # noqa: E402
 from .db import create_all  # noqa: E402
 
 WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
@@ -28,6 +28,8 @@ app.include_router(api.router)
 app.include_router(ws.router)
 app.include_router(memory.router)
 app.include_router(notify.router)
+app.include_router(share.router)
+app.include_router(llm_keys.router)
 
 
 @app.exception_handler(RequestValidationError)

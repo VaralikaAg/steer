@@ -1,0 +1,13 @@
+site_name: Steer
+site_description: An agent crew that lives inside your training run.
+repo_url: https://github.com/VaralikaAg/steer
+docs_dir: docs
+site_dir: site
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Integrations: integrations.md
+  - Bring your own LLM key: llm-keys.md
+  - Big models: big-models.md
+  - MCP: mcp.md
+  - Plugins: plugins.md

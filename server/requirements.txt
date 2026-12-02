@@ -11,3 +11,4 @@ pytest
 argon2-cffi
 psycopg[binary]
 email-validator
+cryptography

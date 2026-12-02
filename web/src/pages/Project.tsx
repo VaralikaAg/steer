@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtTime, fmtUsd, fmtValue } from '../format'
-import type { ApiKey, Impact, Lesson, Member, NewApiKey, ProjectInfo, Role, Run, User } from '../types'
+import type { ApiKey, Impact, Lesson, LlmKeys, Member, NewApiKey, ProjectInfo, Role, Run, User } from '../types'
 import {
   btn,
   btnPrimary,
@@ -118,6 +118,7 @@ export function ProjectPage({ id }: { id: string }) {
           <MembersSection projectId={id} />
         </div>
       )}
+      {project.data?.role === 'owner' && <AiProviderSection projectId={id} />}
       {project.data?.role === 'owner' && <DeleteProjectSection projectId={id} name={project.data.name} />}
     </div>
   )
@@ -324,6 +325,141 @@ function KeysSection({ projectId }: { projectId: string }) {
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  )
+}
+
+const PROVIDER_LABEL: Record<string, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Claude (Anthropic)',
+  grok: 'Grok (xAI)',
+  gemini: 'Gemini (Google)',
+  groq: 'Groq',
+  openrouter: 'OpenRouter',
+  mistral: 'Mistral',
+  deepseek: 'DeepSeek',
+  together: 'Together',
+  ollama: 'Ollama (local)',
+  custom: 'Custom (OpenAI-compatible)',
+}
+
+/** The project's own AI keys for the Doctor and Scribe, tried in the order added, then the server's key. */
+function AiProviderSection({ projectId }: { projectId: string }) {
+  const base = `/api/projects/${projectId}/llm-keys`
+  const saved = useApi<LlmKeys>(base)
+  const [provider, setProvider] = useState('openai')
+  const [customUrl, setCustomUrl] = useState('')
+  const [model, setModel] = useState('')
+  const [key, setKey] = useState('')
+  const [show, setShow] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [error, setError] = useState<string>()
+  const providers = saved.data?.providers ?? {}
+
+  const add = (e: FormEvent) => {
+    e.preventDefault()
+    setError(undefined)
+    setTesting(true)
+    api(base, 'POST', { provider, base_url: customUrl, model, api_key: key })
+      .then(
+        () => {
+          setKey('')
+          setShow(false)
+          saved.reload()
+        },
+        (err: Error) => setError(err.message),
+      )
+      .finally(() => setTesting(false))
+  }
+  const remove = (id: number) => {
+    if (!confirm('Remove this key? The agents stop using it right away.')) return
+    setError(undefined)
+    api(`${base}/${id}`, 'DELETE').then(saved.reload, (err: Error) => setError(err.message))
+  }
+
+  return (
+    <section className="mt-16">
+      <h2 className={sectionTitle}>AI provider</h2>
+      <p className="mt-1 max-w-2xl text-sm text-muted">
+        Use your own key for the Doctor and Scribe. Keys are tried in the order you add them, then the server's own key.
+        Each key is tested before it's saved, stored encrypted, and never shown again.
+      </p>
+
+      <form onSubmit={add} className="mt-4 grid max-w-3xl grid-cols-1 gap-2 sm:grid-cols-2">
+        <select className={`${input} pr-8`} value={provider} onChange={(e) => setProvider(e.target.value)} aria-label="Provider">
+          {Object.keys(providers).map((p) => (
+            <option key={p} value={p}>
+              {PROVIDER_LABEL[p] ?? p}
+            </option>
+          ))}
+        </select>
+        <input
+          className={input}
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          placeholder="Model, e.g. gpt-4o-mini"
+          aria-label="Model"
+          required
+        />
+        {provider === 'custom' ? (
+          <input
+            className={`${input} sm:col-span-2`}
+            type="url"
+            value={customUrl}
+            onChange={(e) => setCustomUrl(e.target.value)}
+            placeholder="https://your-endpoint.example.com/v1"
+            aria-label="Base URL"
+            required
+          />
+        ) : (
+          <p className="truncate font-mono text-xs text-muted sm:col-span-2" title={providers[provider]}>
+            {providers[provider]}
+          </p>
+        )}
+        <div className="flex gap-2 sm:col-span-2">
+          <input
+            className={`${input} min-w-0 flex-1 font-mono`}
+            type={show ? 'text' : 'password'}
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            placeholder={provider === 'ollama' ? 'API key (not needed for Ollama)' : 'API key'}
+            aria-label="API key"
+            autoComplete="off"
+            spellCheck={false}
+            required={provider !== 'ollama'}
+          />
+          <button type="button" className={btn} onClick={() => setShow((s) => !s)} aria-pressed={show}>
+            {show ? 'Hide' : 'Show'}
+          </button>
+          <button className={btnPrimary} disabled={testing}>
+            {testing ? 'Testing…' : 'Test and save'}
+          </button>
+        </div>
+      </form>
+      <ErrorText>{error ?? saved.error}</ErrorText>
+
+      {saved.data?.keys.length === 0 ? (
+        <Empty>No keys yet. The agents use the server's key, if it has one.</Empty>
+      ) : (
+        <ol className="mt-4 max-w-3xl divide-y divide-rule border-t border-ink/25">
+          {saved.data?.keys.map((k) => (
+            <li key={k.id} className="flex items-center gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm">
+                  {PROVIDER_LABEL[k.provider] ?? k.provider} · <span className="font-mono">{k.model}</span>
+                </p>
+                <p className="mt-0.5 text-xs text-muted">
+                  <span className="font-mono">{k.last4 ? `…${k.last4}` : 'key'}</span> · last used {fmtTime(k.last_used_at)}
+                </p>
+                {k.last_error && <p className="mt-0.5 text-xs break-words text-bad">Last error: {k.last_error}</p>}
+              </div>
+              <button className={`${btnQuiet} hover:text-bad`} onClick={() => remove(k.id)} aria-label={`Remove ${k.model} key`}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ol>
       )}
     </section>
   )
