@@ -3,12 +3,10 @@ import uPlot from 'uplot'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtValue } from '../format'
 import { align, clippedRange, orderMetricNames, smooth, type Curve } from '../metrics'
-import { css, themedAxis, useTheme } from '../theme'
+import { css, seriesColor, themedAxis, useTheme } from '../theme'
 import type { MetricsResponse, ProjectInfo, Run } from '../types'
 import { ErrorText, input, ledger, PageHeader, sectionTitle, Status, td, th } from '../ui'
 
-// Signal orange (series-2) is reserved for interventions, so runs skip it.
-const seriesColor = (i: number) => `--series-${[1, 3, 7][i % 3]}`
 // Loss-like metrics improve downwards; everything else (acc, f1…) upwards.
 const lowerIsBetter = (metric: string) => /loss|err|perplexity/i.test(metric)
 

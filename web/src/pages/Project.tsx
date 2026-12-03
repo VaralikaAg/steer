@@ -500,6 +500,7 @@ function MembersSection({ projectId }: { projectId: string }) {
     )
   }
 
+  const owners = members.data?.filter((m) => m.role === 'owner').length
   return (
     <section>
       <h2 className={`${sectionTitle} flex h-9 items-center`}>Members</h2>
@@ -532,9 +533,12 @@ function MembersSection({ projectId }: { projectId: string }) {
               <span className="capitalize">{m.role}</span>
               <span className="hidden text-xs text-muted sm:block">{ROLE_HELP[m.role]}</span>
             </span>
-            <button className={`${btnQuiet} hover:text-bad`} onClick={() => remove(m)} aria-label={`Remove ${m.email}`}>
-              Remove
-            </button>
+            {/* The server refuses to remove the last owner, so don't offer it. */}
+            {!(m.role === 'owner' && owners === 1) && (
+              <button className={`${btnQuiet} hover:text-bad`} onClick={() => remove(m)} aria-label={`Remove ${m.email}`}>
+                Remove
+              </button>
+            )}
           </li>
         ))}
       </ul>

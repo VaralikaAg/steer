@@ -1,4 +1,4 @@
-import type { Probe } from './types'
+import type { Param, ParamSchema, ParamValue, Probe } from './types'
 
 /** Timestamps are UTC; SQLite can drop the offset, so treat naive ISO strings as UTC. */
 export function parseDate(s: string): Date {
@@ -37,4 +37,33 @@ export function branchLabel(variants: Probe['variants'], i: number): string {
   const entries = Object.entries(variants[i] ?? {})
   const changed = entries.filter(([k, v]) => control[k] !== v)
   return (changed.length ? changed : entries).map(([k, v]) => `${k} ${fmtValue(v)}`).join(', ') || `Setting ${i + 1}`
+}
+
+/** A checkpoint path's file name, e.g. "run-step1200.pt". */
+export const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path
+
+/** What the run does on a restart, e.g. "Restart from fresh weights with lr 0.01". */
+export function restartLabel(source: string, params: Record<string, ParamValue> = {}, resetOptimizer = true): string {
+  const edits = Object.entries(params).map(([k, v]) => `${k} ${fmtValue(v)}`)
+  return `Restart from ${source === 'fresh' ? 'fresh weights' : basename(source)}${edits.length ? ` with ${edits.join(', ')}` : ''}${
+    resetOptimizer ? '' : ', keeping the optimizer state'
+  }`
+}
+
+/** A param's allowed range in words, or undefined when it has none. */
+export function fmtRange(schema: ParamSchema): string | undefined {
+  const { minimum: lo, maximum: hi } = schema
+  if (lo !== undefined && hi !== undefined) return `Between ${fmtValue(lo)} and ${fmtValue(hi)}`
+  if (lo !== undefined) return `At least ${fmtValue(lo)}`
+  if (hi !== undefined) return `At most ${fmtValue(hi)}`
+}
+
+/** Why an edited value is invalid for its param's schema, or undefined if it's fine. */
+export function paramError({ schema }: Param, draft: string | boolean): string | undefined {
+  if (schema.type !== 'number' && schema.type !== 'integer') return undefined
+  const n = Number(draft)
+  if (draft === '' || !Number.isFinite(n)) return 'Enter a number'
+  if (schema.type === 'integer' && !Number.isInteger(n)) return 'Enter a whole number'
+  if (schema.minimum !== undefined && n < schema.minimum) return `At least ${fmtValue(schema.minimum)}`
+  if (schema.maximum !== undefined && n > schema.maximum) return `At most ${fmtValue(schema.maximum)}`
 }

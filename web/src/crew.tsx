@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { attemptAt, useAttempts } from './attempts'
 import { cap, fmtTime } from './format'
 import { isCrew, type CrewName } from './types'
 import { sectionTitle } from './ui'
@@ -89,9 +90,14 @@ export function LogRow({
   mark?: MarkKind
   children: ReactNode
 }) {
+  const attempts = useAttempts()
+  const pos = attemptAt(step, attempts)
   return (
     <li className="grid grid-cols-[64px_minmax(0,1fr)] border-t border-rule sm:grid-cols-[84px_minmax(0,1fr)]">
-      <span className="py-3 pr-3 text-right font-display text-lg leading-6 font-medium tabular-nums">{step.toLocaleString()}</span>
+      <span className="py-3 pr-3 text-right font-display text-lg leading-6 font-medium tabular-nums">
+        {attempts.length > 0 && <span className="block font-sans text-xs font-normal whitespace-nowrap text-muted">attempt {pos.attempt}</span>}
+        {pos.step.toLocaleString()}
+      </span>
       <div className="relative min-w-0 border-l border-rule py-3 pl-4">
         {mark && <Mark kind={mark} className="absolute top-[21px] -left-[3px]" />}
         <p className="flex flex-wrap items-baseline gap-x-2.5 text-sm leading-6">

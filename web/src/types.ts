@@ -106,6 +106,8 @@ export interface RunDetail extends Run {
   policy: Policy
   /** Only on a share link's view. */
   share_expires_at?: string
+  /** The script runs inside `steer.attempts()` and is connected, so it can be restarted (F6). */
+  restartable?: boolean
 }
 
 /** An agent action waiting for a person (server/steer_server/agents/base.py). */
@@ -113,8 +115,19 @@ export interface Suggestion {
   id: number
   step: number
   agent: string
-  action: 'set_param' | 'pause' | 'resume' | 'checkpoint' | 'probe'
-  args: { name?: string; value?: ParamValue; probe_id?: number; steps?: number; variants?: Record<string, ParamValue>[] }
+  action: 'set_param' | 'pause' | 'resume' | 'checkpoint' | 'probe' | 'restart'
+  args: {
+    name?: string
+    value?: ParamValue
+    probe_id?: number
+    steps?: number
+    variants?: Record<string, ParamValue>[]
+    /** restart: "fresh" or a checkpoint path, the param edits, and whether the optimizer starts empty. */
+    source?: string
+    params?: Record<string, ParamValue>
+    reset_optimizer?: boolean
+    attempt?: number
+  }
   reason: string
   status: 'pending' | 'applied' | 'dismissed'
   created_at: string
@@ -195,7 +208,7 @@ export type DashMsg =
       author_agent?: string | null
     }
   | { type: 'event'; step: number; kind: string; message: string; data?: unknown }
-  | { type: 'status'; status: RunStatus; live: boolean }
+  | { type: 'status'; status: RunStatus; live: boolean; restartable?: boolean }
   | { type: 'bye'; status: string }
   | { type: 'agent'; entry: JournalEntry }
   | { type: 'suggestion'; suggestion: Suggestion }

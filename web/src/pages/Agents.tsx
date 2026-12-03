@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
 import { api } from '../api'
 import { CrewGlyph, Log, LogRow, Who, type MarkKind } from '../crew'
-import { branchLabel, cap, fmtTime, fmtValue } from '../format'
+import { attemptAt, fmtStep, useAttempts, type Attempt } from '../attempts'
+import { branchLabel, cap, fmtTime, fmtValue, restartLabel } from '../format'
 import type { LiveCurves } from '../metrics'
 import { CREW, type Autonomy, type CrewName, type JournalEntry, type Policy, type Probe, type RunDetail, type Suggestion } from '../types'
 import { btn, btnPrimary, btnQuiet, ErrorText, input, panel, sectionTitle, Segmented } from '../ui'
@@ -13,6 +14,7 @@ const AUTONOMY: { value: Autonomy; label: string; help: string }[] = [
 ]
 
 function title(s: Suggestion, run: RunDetail): string {
+  if (s.action === 'restart') return restartLabel(s.args.source ?? 'fresh', s.args.params, s.args.reset_optimizer ?? true)
   if (s.action === 'probe')
     return `Test ${s.args.variants?.length ?? 'several'} settings for ${s.args.steps?.toLocaleString() ?? 'a few'} steps each`
   if (s.action !== 'set_param') {
@@ -31,10 +33,11 @@ function duties(
   probe: Probe | undefined,
   live: LiveCurves,
   pending: Suggestion[],
+  attempts: Attempt[],
 ): Record<CrewName, Duty> {
   const ended = run.status === 'finished' || run.status === 'crashed'
   const last = (agent: CrewName, kind?: string) => journal.findLast((j) => j.agent === agent && (!kind || j.kind === kind))
-  const at = (e: JournalEntry) => `step ${e.step.toLocaleString()}`
+  const at = (e: JournalEntry) => fmtStep(e.step, attempts)
 
   const alert = last('watchdog', 'alert')
   const watchdog: Duty = {
@@ -55,10 +58,12 @@ function duties(
     doc?.kind === 'thought'
       ? { state: 'Thinking…', detail: doc.message, active: true }
       : fixes
-        ? { state: `Suggested ${fixes === 1 ? 'a fix' : `${fixes} fixes`}. ${fixes === 1 ? 'It waits' : 'They wait'} for you below.` }
+        ? { state: `Suggested ${fixes === 1 ? 'a fix' : `${fixes} fixes`}. ${fixes === 1 ? 'It waits' : 'They wait'} below for a decision.` }
         : doc
           ? { state: `Diagnosed the run at ${at(doc)}`, detail: doc.message }
-          : { state: 'On call', detail: 'Wakes when the Watchdog raises an alert, or when you ask.' }
+          : ended
+            ? { state: 'Off duty. The run has ended.' }
+            : { state: 'On call', detail: 'Wakes when the Watchdog raises an alert, or when someone asks.' }
 
   const n = probe?.variants.length ?? 0
   const branches = probe ? (live[probe.id] ?? []) : []
@@ -80,11 +85,11 @@ function duties(
         ? { state: `Getting ready to test ${n} settings`, active: true }
         : probe.status === 'failed'
           ? {
-              state: `The test at step ${probe.step.toLocaleString()} failed`,
+              state: `The test at ${fmtStep(probe.step, attempts)} failed`,
               detail: probe.results && 'error' in probe.results ? probe.results.error : undefined,
             }
           : {
-              state: `Tested ${n} settings at step ${probe.step.toLocaleString()}`,
+              state: `Tested ${n} settings at ${fmtStep(probe.step, attempts)}`,
               detail:
                 probe.winner == null
                   ? 'No setting finished cleanly.'
@@ -130,8 +135,9 @@ export function CrewPanel({
   // Oldest first: an agent posts its alternatives best first. Nothing can be applied to an ended run.
   const pending = ended ? [] : suggestions.filter((s) => s.status === 'pending').toSorted((a, b) => a.id - b.id)
   const level = AUTONOMY.find((a) => a.value === run.policy.autonomy) ?? AUTONOMY[1]
-  const canEdit = run.role !== 'viewer' && !ended
-  const duty = duties(run, journal, probes[0], live, pending)
+  // Readers who can't act (shared link, viewer, ended or disconnected run) see the state without the controls.
+  const canEdit = !blocked
+  const duty = duties(run, journal, probes[0], live, pending, useAttempts())
   const thinking = journal.findLast((j) => j.agent === 'doctor')?.kind === 'thought'
 
   const call = (p: Promise<unknown>) => {
@@ -146,7 +152,13 @@ export function CrewPanel({
     <section aria-label="Crew">
       <div className="flex items-center justify-between gap-3">
         <h2 className={sectionTitle}>Crew</h2>
-        <Segmented label="Agent autonomy" value={level.value} options={AUTONOMY} onChange={setAutonomy} disabled={!canEdit} />
+        {canEdit ? (
+          <Segmented label="Agent autonomy" value={level.value} options={AUTONOMY} onChange={setAutonomy} />
+        ) : (
+          <span className="text-sm text-muted">
+            Autonomy: <span className="font-medium text-ink">{level.label}</span>
+          </span>
+        )}
       </div>
       <p className="mt-1 text-sm text-muted">{level.help}</p>
 
@@ -170,9 +182,9 @@ export function CrewPanel({
                   {d.state}
                 </p>
                 {d.detail && <p className="mt-0.5 line-clamp-2 text-sm text-muted">{d.detail}</p>}
-                {agent === 'doctor' && !ended && (
+                {agent === 'doctor' && canEdit && (
                   <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <button className={`${btn} h-8`} onClick={ask} disabled={!!blocked || thinking} title={blocked}>
+                    <button className={`${btn} h-8`} onClick={ask} disabled={thinking}>
                       Ask the Doctor
                     </button>
                     {asked && !thinking && (
@@ -191,20 +203,22 @@ export function CrewPanel({
 
       {pending.length > 0 && (
         <div className="mt-6">
-          <h3 className="text-sm font-medium">Waiting for you</h3>
-          <ul className="mt-2 space-y-3" aria-label="Suggestions waiting for you">
+          <h3 className="text-sm font-medium">{canEdit ? 'Waiting for you' : 'Waiting for a decision'}</h3>
+          <ul className="mt-2 space-y-3" aria-label="Suggestions waiting for a decision">
             {pending.map((s) => (
-              <SuggestionCard key={s.id} s={s} run={run} blocked={blocked} />
+              <SuggestionCard key={s.id} s={s} run={run} canAct={canEdit} />
             ))}
           </ul>
         </div>
       )}
 
-      <details className="mt-4">
-        <summary className="cursor-pointer text-sm text-muted select-none hover:text-ink">Limits</summary>
-        {/* Keyed by policy: a saved (or someone else's) change remounts the form with the new values. */}
-        <LimitsForm key={JSON.stringify(run.policy)} run={run} canEdit={canEdit} />
-      </details>
+      {canEdit && (
+        <details className="mt-4">
+          <summary className="cursor-pointer text-sm text-muted select-none hover:text-ink">Limits</summary>
+          {/* Keyed by policy: a saved (or someone else's) change remounts the form with the new values. */}
+          <LimitsForm key={JSON.stringify(run.policy)} run={run} />
+        </details>
+      )}
     </section>
   )
 }
@@ -212,7 +226,7 @@ export function CrewPanel({
 const bound = (s: string) => (s.trim() === '' ? null : Number(s))
 
 /** Edit the policy's limits: per-parameter bounds, whether lr may go up, the action rate and the probe budget. */
-function LimitsForm({ run, canEdit }: { run: RunDetail; canEdit: boolean }) {
+function LimitsForm({ run }: { run: RunDetail }) {
   const { policy } = run
   const numeric = run.params.filter((p) => p.schema.type === 'number' || p.schema.type === 'integer')
   const [bounds, setBounds] = useState(() =>
@@ -247,7 +261,7 @@ function LimitsForm({ run, canEdit }: { run: RunDetail; canEdit: boolean }) {
 
   return (
     <form onSubmit={save} className={`${panel} mt-2 p-4`}>
-      <fieldset disabled={!canEdit || state.busy} className="space-y-4">
+      <fieldset disabled={state.busy} className="space-y-4">
         <legend className="sr-only">Agent limits</legend>
         {numeric.length > 0 && (
           <div>
@@ -311,24 +325,25 @@ function LimitsForm({ run, canEdit }: { run: RunDetail; canEdit: boolean }) {
             onChange={(e) => setBudget(e.target.value)}
           />
         </label>
-        {canEdit && (
-          <button className={btnPrimary} disabled={state.busy}>
-            Save limits
-          </button>
-        )}
+        <button className={btnPrimary} disabled={state.busy}>
+          Save limits
+        </button>
       </fieldset>
-      {!canEdit && (
-        <p className="mt-3 text-xs text-muted">{run.role === 'viewer' ? 'Only controllers can change limits.' : 'This run has ended.'}</p>
-      )}
       <ErrorText>{state.error}</ErrorText>
     </form>
   )
 }
 
-function SuggestionCard({ s, run, blocked }: { s: Suggestion; run: RunDetail; blocked?: string }) {
+/** `canAct` false (a reader who can't change the run) shows the suggestion without Apply/Dismiss. */
+function SuggestionCard({ s, run, canAct }: { s: Suggestion; run: RunDetail; canAct: boolean }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const attempts = useAttempts()
   const resolve = (decision: 'apply' | 'dismiss') => {
+    if (decision === 'apply' && s.action === 'restart') {
+      const next = attemptAt(run.current_step, attempts).attempt + 1
+      if (!confirm(`Restart can't be undone. Attempt ${next} will start at step 0.`)) return
+    }
     setBusy(true)
     setError(undefined)
     // On success the server's suggestion message removes this card.
@@ -340,7 +355,7 @@ function SuggestionCard({ s, run, blocked }: { s: Suggestion; run: RunDetail; bl
     <li className="rounded-lg border border-signal/45 border-l-[3px] border-l-signal bg-surface p-4">
       <p className="flex flex-wrap items-baseline gap-x-2 text-sm">
         <Who name={s.agent} />
-        <span className="text-muted">at step {s.step.toLocaleString()}</span>
+        <span className="text-muted">at {fmtStep(s.step, attempts)}</span>
       </p>
       <p className="mt-2 font-mono text-[15px] font-medium">{title(s, run)}</p>
       {s.action === 'probe' && s.args.variants && (
@@ -351,14 +366,16 @@ function SuggestionCard({ s, run, blocked }: { s: Suggestion; run: RunDetail; bl
         </ul>
       )}
       <p className="mt-1.5 text-sm leading-relaxed">{s.reason}</p>
-      <div className="mt-3 flex gap-2">
-        <button className={btnPrimary} disabled={busy || !!blocked} title={blocked} onClick={() => resolve('apply')}>
-          {s.action === 'probe' ? 'Run the test' : s.action === 'set_param' && run.status === 'paused' ? 'Apply and resume' : 'Apply'}
-        </button>
-        <button className={btnQuiet} disabled={busy || run.role === 'viewer'} onClick={() => resolve('dismiss')}>
-          Dismiss
-        </button>
-      </div>
+      {canAct && (
+        <div className="mt-3 flex gap-2">
+          <button className={btnPrimary} disabled={busy} onClick={() => resolve('apply')}>
+            {s.action === 'probe' ? 'Run the test' : s.action === 'set_param' && run.status === 'paused' ? 'Apply and resume' : 'Apply'}
+          </button>
+          <button className={btnQuiet} disabled={busy} onClick={() => resolve('dismiss')}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <ErrorText>{error}</ErrorText>
     </li>
   )
@@ -372,6 +389,7 @@ const KIND: Record<string, { label?: string; mark?: MarkKind }> = {
   alert: { label: 'Alert', mark: 'warn' },
   error: { label: 'Error', mark: 'bad' },
   lesson: { label: 'Lesson saved' },
+  restart: { label: 'Restarted', mark: 'change' },
 }
 
 function Entries({ title, help, empty, entries }: { title: string; help: string; empty: string; entries: JournalEntry[] }) {
@@ -419,14 +437,16 @@ export function RunJournal({ entries }: { entries: JournalEntry[] }) {
 
 /** The Scribe's write-up of an ended run: the closing entry of the log, set apart at the top of the page. */
 export function Postmortem({ entry }: { entry: JournalEntry }) {
+  const attempts = useAttempts()
+  const at = attemptAt(entry.step, attempts)
   return (
     <section
       aria-label="How this run went"
       className="mb-12 grid border-t-2 border-b border-rule border-t-ink grid-cols-[64px_minmax(0,1fr)] sm:grid-cols-[84px_minmax(0,1fr)]"
     >
       <p className="py-5 pr-3 text-right">
-        <span className="block text-xs text-muted">Ended</span>
-        <span className="font-display text-2xl font-semibold tabular-nums">{entry.step.toLocaleString()}</span>
+        <span className="block text-xs text-muted">Ended{attempts.length > 0 && `, attempt ${at.attempt}`}</span>
+        <span className="font-display text-2xl font-semibold tabular-nums">{at.step.toLocaleString()}</span>
       </p>
       <div className="min-w-0 border-l border-rule py-5 pl-5">
         <h2 className={sectionTitle}>How this run went</h2>

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { api, useApi } from '../api'
+import { attemptAt, attemptsOf, AttemptsContext, fmtStep, useAttempts } from '../attempts'
 import { Chart, type Marker } from '../Chart'
-import { fmtMinutes, fmtTime, fmtValue, parseDate } from '../format'
+import { fmtMinutes, fmtRange, fmtTime, fmtValue, paramError, parseDate } from '../format'
 import { lossPoints, mergeMetrics, orderMetricNames, type LiveCurves, type Metrics } from '../metrics'
 import { ProbeRace } from '../ProbeRace'
+import { RestartButton } from '../Restart'
 import type {
   Change,
   Command,
@@ -86,11 +88,13 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
         case 'change_applied': {
           const author = msg.author_agent ?? (user && msg.author_user_id === user.id ? user.email : 'another user')
           setRun((r) => r && { ...r, params: r.params.map((p) => (p.name === msg.name ? { ...p, value: msg.new } : p)) })
-          // Negative ids keep live rows' keys distinct from persisted ones until the next refresh.
+          // Negative ids keep live rows' keys distinct from persisted ones until the refetch below swaps in the
+          // saved row, whose real id lets Undo show without a reload. The server stores the change before broadcasting it.
           setChanges((c) => [
             ...c,
             { id: -(c.length + 1), step: msg.step, param: msg.name, old_value: msg.old, new_value: msg.new, author, created_at: now },
           ])
+          api<Change[]>(`${base}/changes`).then(setChanges, () => undefined) // the live row stays if this fails
           break
         }
         case 'event':
@@ -100,7 +104,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
           ])
           break
         case 'status':
-          setRun((r) => r && { ...r, status: msg.status, live: msg.live })
+          setRun((r) => r && { ...r, status: msg.status, live: msg.live, restartable: msg.restartable ?? r.restartable })
           break
         case 'bye':
           setRun((r) => r && { ...r, live: false })
@@ -184,11 +188,22 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
     ],
     [changes, probes],
   )
+  const attempts = useMemo(() => attemptsOf(journal), [journal])
   const [project, setProject] = useState<ProjectInfo>()
   const projectId = run?.project_id
   useEffect(() => {
     if (projectId !== undefined && !share) api<ProjectInfo>(`/api/projects/${projectId}`).then(setProject, () => undefined) // name is cosmetic
   }, [projectId, share])
+
+  const canShare = !share && run?.role !== 'viewer'
+  // The tab lives in the URL (#/runs/7/activity) so refresh and shared links keep it; unknown or forbidden ones fall back.
+  const tab: Tab = urlTab === 'activity' || (urlTab === 'share' && canShare) ? urlTab : 'overview'
+  const loaded = !!run
+  useEffect(() => {
+    // A fallback rewrites the URL so it says what's shown (no hashchange, so no extra render or history entry).
+    if (loaded && (urlTab ?? 'overview') !== tab)
+      history.replaceState(null, '', tabHash(id, share, tab))
+  }, [loaded, urlTab, tab, share, id])
 
   if (!run) return error ? <ErrorText>{error}</ErrorText> : <p className="text-muted">Loading run…</p>
 
@@ -202,13 +217,12 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
       : !run.live
         ? 'The run isn’t connected right now, so changes are off.'
         : undefined
-  const canShare = !share && run.role !== 'viewer'
-  // The tab lives in the URL (#/runs/7/activity) so refresh and shared links keep it; unknown or forbidden ones fall back.
-  const tab: Tab = urlTab === 'activity' || (urlTab === 'share' && canShare) ? urlTab : 'overview'
   const command: SendCommand = (cmd) => api(`/api/runs/${id}/commands`, 'POST', cmd)
   const [primary, ...rest] = orderMetricNames(Object.keys(metrics))
   const postmortem = ended ? journal.findLast((j) => j.agent === 'scribe' && j.kind === 'postmortem') : undefined
   const latest = primary ? metrics[primary][1].at(-1) : undefined
+  const now = attemptAt(run.current_step, attempts)
+  const restartable = !!run.restartable && !blocked && (run.status === 'running' || run.status === 'paused')
   const facts = [
     ['Model', run.model_family],
     ['Optimizer', run.optimizer],
@@ -218,7 +232,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
   ].filter((f): f is [string, string] => !!f[1])
 
   return (
-    <div>
+    <AttemptsContext value={attempts}>
       <PageHeader
         seed={run.name}
         crumbs={
@@ -231,7 +245,13 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
               ]
         }
         title={run.name}
-        aside={!ended && !share && <Controls status={run.status} blocked={blocked} command={command} />}
+        aside={
+          canShare && (
+            <Controls status={run.status} show={!blocked} command={command}>
+              <RestartButton run={run} journal={journal} available={restartable} />
+            </Controls>
+          )
+        }
       >
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
           <Status status={run.status} live={run.live} />
@@ -241,7 +261,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
           )}
         </div>
         <dl className="mt-8 flex flex-wrap items-end gap-x-10 gap-y-6">
-          <Readout label="Step" value={run.current_step.toLocaleString()} big />
+          <Readout label={now.attempt > 1 ? `Step, attempt ${now.attempt}` : 'Step'} value={now.step.toLocaleString()} big />
           {latest !== undefined && <Readout label={`Latest ${primary}`} value={fmtValue(latest)} big />}
           <div className="flex flex-wrap gap-x-8 gap-y-4 sm:border-l sm:border-rule sm:pl-10">
             {facts.map(([label, value]) => (
@@ -253,7 +273,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
       <ErrorText>{error}</ErrorText>
       <Tabs
         value={tab}
-        onChange={(t) => (location.hash = `#/${share ? 'share' : 'runs'}/${id}${t === 'overview' ? '' : `/${t}`}`)}
+        onChange={(t) => (location.hash = tabHash(id, share, t))}
         tabs={[
           { value: 'overview', label: 'Overview' },
           { value: 'activity', label: `Activity (${changes.length + journal.length})` },
@@ -261,6 +281,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
         ]}
       />
 
+      <div role="tabpanel" id={`run-panel-${tab}`} aria-labelledby={`run-tab-${tab}`}>
       {tab === 'overview' && postmortem && <Postmortem entry={postmortem} />}
       {tab === 'overview' && (
         <div className="grid items-start gap-x-10 gap-y-12 lg:grid-cols-[minmax(0,1fr)_320px]">
@@ -270,11 +291,11 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
                 <Empty>No metrics yet. They appear once the training script calls steer.step().</Empty>
               ) : (
                 <>
-                  <Chart title={primary} data={metrics[primary]} markers={markers} height={300} clip />
+                  <Chart title={primary} data={metrics[primary]} markers={markers} attempts={attempts} height={300} clip />
                   {rest.length > 0 && (
                     <div className="mt-6 grid gap-x-8 gap-y-6 border-t border-rule pt-6 md:grid-cols-2">
                       {rest.map((name) => (
-                        <Chart key={name} title={name} data={metrics[name]} markers={markers} height={140} labels={false} />
+                        <Chart key={name} title={name} data={metrics[name]} markers={markers} attempts={attempts} height={140} labels={false} />
                       ))}
                     </div>
                   )}
@@ -327,22 +348,36 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
           <RunJournal entries={journal.filter((j) => j.agent === 'scribe' && j.kind !== 'postmortem')} />
         </div>
       )}
-    </div>
+      </div>
+    </AttemptsContext>
   )
 }
 
 type Tab = 'overview' | 'activity' | 'share'
+const tabHash = (id: string, share: string | undefined, t: Tab) => `#/${share ? 'share' : 'runs'}/${id}${t === 'overview' ? '' : `/${t}`}`
 
-/** Splits the run page so charts and controls aren't buried under the logs. */
+/** Splits the run page so charts and controls aren't buried under the logs. Arrow keys, Home and End move between tabs. */
 function Tabs({ value, onChange, tabs }: { value: Tab; onChange: (t: Tab) => void; tabs: { value: Tab; label: string }[] }) {
+  const onKeyDown = (e: KeyboardEvent) => {
+    const i = tabs.findIndex((t) => t.value === value)
+    const j = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key]
+    if (j === undefined) return
+    e.preventDefault()
+    const next = tabs[(j + tabs.length) % tabs.length].value
+    onChange(next)
+    document.getElementById(`run-tab-${next}`)?.focus()
+  }
   return (
-    <div role="tablist" aria-label="Run sections" className="-mt-4 mb-8 flex gap-6 border-b border-rule">
+    <div role="tablist" aria-label="Run sections" className="-mt-4 mb-8 flex gap-6 border-b border-rule" onKeyDown={onKeyDown}>
       {tabs.map((t) => (
         <button
           key={t.value}
+          id={`run-tab-${t.value}`}
           type="button"
           role="tab"
           aria-selected={value === t.value}
+          aria-controls={`run-panel-${t.value}`}
+          tabIndex={value === t.value ? 0 : -1}
           onClick={() => onChange(t.value)}
           className={`-mb-px border-b-2 pb-3 text-sm font-medium transition-colors ${
             value === t.value ? 'border-ink text-ink' : 'border-transparent text-muted hover:text-ink'
@@ -367,7 +402,19 @@ function Readout({ label, value, big }: { label: string; value: string; big?: bo
   )
 }
 
-function Controls({ status, blocked, command }: { status: RunDetail['status']; blocked?: string; command: SendCommand }) {
+function Controls({
+  status,
+  show,
+  command,
+  children,
+}: {
+  status: RunDetail['status']
+  /** Save checkpoint and Pause/Resume; hidden when the reader can't use them. */
+  show: boolean
+  command: SendCommand
+  /** Extra buttons before the usual ones, e.g. Restart. */
+  children?: ReactNode
+}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const send = (type: 'pause' | 'resume' | 'checkpoint') => {
@@ -377,18 +424,22 @@ function Controls({ status, blocked, command }: { status: RunDetail['status']; b
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false))
   }
-  const disabled = !!blocked || busy
   const paused = status === 'paused'
 
   return (
     <div className="flex flex-col items-end">
-      <div className="flex gap-2">
-        <button className={btn} disabled={disabled} onClick={() => send('checkpoint')} title={blocked}>
-          Save checkpoint
-        </button>
-        <button className={btnPrimary} disabled={disabled} onClick={() => send(paused ? 'resume' : 'pause')} title={blocked}>
-          {paused ? 'Resume' : 'Pause'}
-        </button>
+      <div className="flex flex-wrap justify-end gap-2">
+        {children}
+        {show && (
+          <>
+            <button className={btn} disabled={busy} onClick={() => send('checkpoint')}>
+              Save checkpoint
+            </button>
+            <button className={btnPrimary} disabled={busy} onClick={() => send(paused ? 'resume' : 'pause')}>
+              {paused ? 'Resume' : 'Pause'}
+            </button>
+          </>
+        )}
       </div>
       <ErrorText>{error}</ErrorText>
     </div>
@@ -397,6 +448,7 @@ function Controls({ status, blocked, command }: { status: RunDetail['status']; b
 
 function ParamRow({ param, last, disabled, command }: { param: Param; last?: Change; disabled: boolean; command: SendCommand }) {
   const { name, value, schema } = param
+  const attempts = useAttempts()
   const numeric = schema.type === 'number' || schema.type === 'integer'
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<string | boolean>(typeof value === 'boolean' ? value : String(value))
@@ -410,14 +462,7 @@ function ParamRow({ param, last, disabled, command }: { param: Param; last?: Cha
       (err: Error) => setState({ error: err.message }),
     )
   }
-  const range =
-    schema.minimum !== undefined && schema.maximum !== undefined
-      ? `Between ${fmtValue(schema.minimum)} and ${fmtValue(schema.maximum)}`
-      : schema.minimum !== undefined
-        ? `At least ${fmtValue(schema.minimum)}`
-        : schema.maximum !== undefined
-          ? `At most ${fmtValue(schema.maximum)}`
-          : undefined
+  const range = fmtRange(schema)
 
   return (
     <div className="border-t border-rule py-3">
@@ -435,7 +480,7 @@ function ParamRow({ param, last, disabled, command }: { param: Param; last?: Cha
       {last && !editing && (
         <p className="mt-1 flex items-center gap-2 text-xs text-muted">
           <Mark kind="change" />
-          Changed from {fmtValue(last.old_value)} at step {last.step.toLocaleString()}
+          Changed from {fmtValue(last.old_value)} at {fmtStep(last.step, attempts)}
         </p>
       )}
       {editing && (
@@ -491,16 +536,6 @@ const RERUN_TARGETS: { value: RerunTarget; label: string }[] = [
   { value: 'slurm', label: 'Slurm' },
   { value: 'notebook', label: 'Colab / Kaggle' },
 ]
-
-/** Why a re-run value is invalid for its param's schema, or undefined if it's fine. */
-function rerunError({ schema }: Param, draft: string | boolean): string | undefined {
-  if (schema.type !== 'number' && schema.type !== 'integer') return undefined
-  const n = Number(draft)
-  if (draft === '' || !Number.isFinite(n)) return 'Enter a number'
-  if (schema.type === 'integer' && !Number.isInteger(n)) return 'Enter a whole number'
-  if (schema.minimum !== undefined && n < schema.minimum) return `At least ${fmtValue(schema.minimum)}`
-  if (schema.maximum !== undefined && n > schema.maximum) return `At most ${fmtValue(schema.maximum)}`
-}
 
 const SHARE_DAYS = [
   { value: '7', label: '7 days' },
@@ -583,7 +618,7 @@ function RerunPanel({ params }: { params: Param[] }) {
     Object.fromEntries(params.map((p) => [p.name, typeof p.value === 'boolean' ? p.value : String(p.value)])),
   )
   const [target, setTarget] = useState<RerunTarget>('terminal')
-  const invalid = params.some((p) => rerunError(p, drafts[p.name]))
+  const invalid = params.some((p) => paramError(p, drafts[p.name]))
   // Every param goes in, not only edited ones: the run may itself have started from overrides or live changes.
   const json = JSON.stringify(
     Object.fromEntries(
@@ -611,7 +646,7 @@ function RerunPanel({ params }: { params: Param[] }) {
         {params.map((p) => {
           const d = drafts[p.name]
           const set = (v: string | boolean) => setDrafts((all) => ({ ...all, [p.name]: v }))
-          const error = rerunError(p, d)
+          const error = paramError(p, d)
           const numeric = p.schema.type === 'number' || p.schema.type === 'integer'
           return (
             <label key={p.name} className="block">
@@ -656,7 +691,7 @@ function RerunPanel({ params }: { params: Param[] }) {
   )
 }
 
-const EVENT_MARK: Record<string, MarkKind> = { guardrail: 'bad', rejected: 'bad', paused: 'warn', resumed: 'ok' }
+const EVENT_MARK: Record<string, MarkKind> = { guardrail: 'bad', rejected: 'bad', paused: 'warn', resumed: 'ok', attempt: 'change' }
 
 /** Parameter changes and run events in one log, newest first. Changes carry the signal mark used on the charts. */
 function Timeline({

@@ -58,3 +58,6 @@ export const themedAxis = (): uPlot.Axis => ({
   ticks: { show: false },
   font: `12px 'Hanken Grotesk', system-ui, sans-serif`,
 })
+
+// Signal orange (series-2) is reserved for interventions, so compared runs and attempts skip it.
+export const seriesColor = (i: number) => `--series-${[1, 3, 7][i % 3]}`

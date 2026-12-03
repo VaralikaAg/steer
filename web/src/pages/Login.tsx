@@ -4,14 +4,14 @@ import { Contours } from '../Contours'
 import type { User } from '../types'
 import { btnPrimary, ErrorText, input, Logo, ThemeToggle } from '../ui'
 
-export function LoginPage({ onAuth }: { onAuth: (user: User) => void }) {
-  const [mode, setMode] = useState<'login' | 'signup'>('login')
+/** `signup` comes from the URL (#/signup vs #/login) so reload and Back keep the form the reader chose. */
+export function LoginPage({ onAuth, signup }: { onAuth: (user: User) => void; signup: boolean }) {
+  const mode = signup ? 'signup' : 'login'
   const [form, setForm] = useState({ email: '', password: '', name: '' })
   const [confirm, setConfirm] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
-  const signup = mode === 'signup'
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
@@ -114,7 +114,7 @@ export function LoginPage({ onAuth }: { onAuth: (user: User) => void }) {
               type="button"
               className="font-medium text-ink underline decoration-rule underline-offset-4 hover:decoration-ink"
               onClick={() => {
-                setMode(signup ? 'login' : 'signup')
+                location.hash = signup ? '#/login' : '#/signup'
                 setError(undefined)
               }}
             >

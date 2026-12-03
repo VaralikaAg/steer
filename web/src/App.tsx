@@ -19,11 +19,11 @@ function useHash() {
 }
 
 export default function App() {
-  // Routes: #/login, #/projects, #/projects/:id, #/runs/:id, #/compare/:projectId/:runId,runId, #/share/:token (no login)
+  // Routes: #/login, #/signup, #/projects, #/projects/:id, #/runs/:id, #/compare/:projectId/:runId,runId, #/share/:token (no login)
   const [page, id, extra] = useHash().replace(/^#\/?/, '').split('/')
   const [user, setUser] = useState<User>()
   const [error, setError] = useState<string>()
-  const needsUser = !user && page !== 'login' && page !== 'share'
+  const needsUser = !user && page !== 'login' && page !== 'signup' && page !== 'share'
 
   useEffect(() => {
     if (!needsUser) return
@@ -33,9 +33,10 @@ export default function App() {
     })
   }, [needsUser])
 
-  if (page === 'login') {
+  if (page === 'login' || page === 'signup') {
     return (
       <LoginPage
+        signup={page === 'signup'}
         onAuth={(u) => {
           setUser(u)
           location.hash = '#/projects'

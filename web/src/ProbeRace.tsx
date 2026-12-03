@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import uPlot from 'uplot'
+import { fmtStep, useAttempts } from './attempts'
 import { branchLabel, fmtValue } from './format'
 import { align, smooth, type Curve, type LiveCurves } from './metrics'
 import { css, themedAxis, useTheme } from './theme'
@@ -101,6 +102,7 @@ function RaceChart({ curves, winner, onHover }: { curves: Curve[]; winner: numbe
 export function ProbeRace({ probes, live }: { probes: Probe[]; live: LiveCurves }) {
   const [picked, setPicked] = useState<number>()
   const [hover, setHover] = useState<number>()
+  const attempts = useAttempts()
   const probe = probes.find((p) => p.id === picked) ?? probes[0]
   const branches = probe?.results && 'branches' in probe.results ? probe.results.branches : undefined
   const error = probe?.results && 'error' in probe.results ? probe.results.error : undefined
@@ -112,7 +114,7 @@ export function ProbeRace({ probes, live }: { probes: Probe[]; live: LiveCurves 
 
   if (!probe) return null
 
-  const what = `${curves.length} settings for ${probe.steps.toLocaleString()} steps each from step ${probe.step.toLocaleString()}`
+  const what = `${curves.length} settings for ${probe.steps.toLocaleString()} steps each from ${fmtStep(probe.step, attempts)}`
   const status = {
     pending: `Getting ready to test ${what}.`,
     running: `Testing ${what}…`,
@@ -139,7 +141,7 @@ export function ProbeRace({ probes, live }: { probes: Probe[]; live: LiveCurves 
           >
             {probes.map((p, i) => (
               <option key={p.id} value={p.id}>
-                From step {p.step.toLocaleString()}
+                From {fmtStep(p.step, attempts)}
                 {i === 0 ? ' (latest)' : ''}
               </option>
             ))}
