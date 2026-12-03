@@ -43,7 +43,7 @@ for step, batch in enumerate(loader):
     steer.step(step, loss=loss)    # safe point: apply changes, pause, checkpoint, guardrails, probes
 ```
 
-Once connected, the SDK prints the run's dashboard link (`steer: watch this run live at https://…/#/runs/12`). Training never waits on the server. If the server is unreachable, the SDK buffers and keeps retrying in the background.
+Once connected, the SDK prints the run's dashboard link (`steer: watch this run live at https://…/#/runs/12`). Training never waits on the server. If the server is unreachable, the SDK buffers and keeps retrying in the background. If the job gets SIGTERM (e.g. a Slurm time limit), the run is closed as crashed with that reason instead of being left "disconnected"; a SIGTERM handler your script already set still runs.
 
 ### Re-running with changes
 
@@ -54,6 +54,20 @@ STEER_OVERRIDES='{"lr":0.001,"weight_decay":0.0005}' python train.py    # or: ..
 ```
 
 `steer.param()` replaces its default with the override, checked against the same bounds as a live change, and applies it to the optimizer the same way. A bad value stops the script at startup, and a name the script never registers is logged as a warning. The `rerun_command` MCP tool returns the same commands.
+
+### Restarting a live run
+
+A run that is still running or paused can start over in the same process, on the same run page, from fresh weights or one of its checkpoints, with optional param edits. Wrap the loop in attempts and build the data loader inside it:
+
+```python
+for attempt in steer.attempts():
+    with attempt:                               # a Restart from the dashboard ends the attempt here
+        for step, batch in enumerate(loader):
+            ...
+            steer.step(step, loss=loss)
+```
+
+Each attempt counts its steps from 0, and the chart draws one line per attempt. A restart always needs a person's approval. Under DDP, `attempts()` runs once and the Restart button stays hidden. See [docs/restart.md](docs/restart.md).
 
 ## The agent crew
 
@@ -80,7 +94,7 @@ A blocked action becomes a suggestion card on the dashboard and, if alerts are s
 
 ### Speculative probing
 
-The SDK snapshots the model, optimizer, scheduler, RNG state and params. It trains each variant for M steps, restores the snapshot, and reports per-branch curves. The dashboard shows these as a probe race. The probe runs inside your one process on your one GPU, and the run's step counter continues from where the probe started.
+The SDK snapshots the model, optimizer, scheduler, RNG state and params. It trains each variant for M steps, restores the snapshot, and reports per-branch curves. The dashboard shows these as a probe race. The probe runs inside your one process on your one GPU, and the run's step counter continues from where the probe started. Branches are compared on `loss` (lower is better); pick another metric with `steer.init(probe_metric="val_ce")`. Without one, a metric ending in `loss` is used, else the first metric the run reports.
 
 ### Memory (lessons)
 

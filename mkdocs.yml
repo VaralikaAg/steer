@@ -9,5 +9,6 @@ nav:
   - Integrations: integrations.md
   - Bring your own LLM key: llm-keys.md
   - Big models: big-models.md
+  - Restart a live run: restart.md
   - MCP: mcp.md
   - Plugins: plugins.md

@@ -48,7 +48,8 @@ Whenever the user gives an instruction that applies beyond the current task, add
 - **Check end to end when it matters.** For features that cross the network (sockets, public links), also run a real server on a throwaway SQLite DB and drive it with the real SDK, not only `TestClient`. For UI changes, take before/after screenshots of the real page (Playwright in a scratch venv, never added to the project) and look at them. Restart the server after server edits: it doesn't auto-reload.
 - **Every page must work on phone, tablet and laptop.** For UI changes, check 390, 820 and 1440 px widths: no sideways scroll and no console errors.
 - **Page state that matters belongs in the URL** (e.g. the run tab, `#/runs/7/activity`), so reload, Back and shared links keep it.
-- **When asked to "start it", leave it running for the user** with a demo account and a live run to click through, and give the URLs.
+- **When asked to "start it", leave it running for the user** with a demo account and a live run to click through, and give the URLs. Start the docs site too (`mkdocs serve`).
+- **Test every edge yourself before handing over.** Don't hand the user something to check that you haven't already driven through each edge case yourself (real server, real SDK, real browser).
 - **Keep the UI uncluttered and easy to navigate.** Group secondary content (logs, sharing) behind tabs or sections instead of stacking everything on one page. Hide controls a reader can't use (e.g. on a shared link) rather than showing them disabled.
 - **Keep checklists in `MarkdownFiles`.** Edge cases and test results go in a `.md` checklist (e.g. `Steer — Test Checklist.md`, `Steer — Sharing & Roles Edge Cases.md`). Tick each item only after it is verified.
 - **Prefer event-driven over polling.** Don't add timers or periodic checks when an event can trigger the work (e.g. kicked members are closed via `bus.kick`, not a 5-second poll).
@@ -63,6 +64,8 @@ Whenever the user gives an instruction that applies beyond the current task, add
   - Restart with fresh weights is only for live runs; finished runs keep "Re-run with changes".
   - Any LLM provider key goes behind one shared provider base class.
   - Give users a choice, with a recommended default, wherever more than one behaviour makes sense.
+  - No "log in with Claude / ChatGPT / OpenRouter" for the AI: users bring an API key (F7). OpenRouter OAuth was offered and declined (Dec 2).
+  - Restart (F6) is never automatic in any autonomy mode: it always needs a person's approval.
 
 ### 3. Understand before editing
 

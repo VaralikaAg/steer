@@ -14,6 +14,7 @@ all within limits you set.
 - [Integrations](integrations.md): use Steer next to W&B, PyTorch Lightning or Hugging Face.
 - [Bring your own LLM key](llm-keys.md): give each project its own model key.
 - [Big models](big-models.md): probe snapshots on CPU or disk, and multi-GPU runs.
+- [Restart a live run](restart.md): start over from fresh weights or a checkpoint without stopping the script.
 - [MCP](mcp.md): let Claude watch and steer your runs.
 - [Plugins](plugins.md): write your own agent.
 
