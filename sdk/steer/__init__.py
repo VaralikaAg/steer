@@ -14,6 +14,11 @@ to Steer; each steer.step() broadcasts its commands so every rank applies them a
 
 OOM rescue: wrap the step in `with steer.oom_guard():` and register `steer.param("batch_size", ...)`; a CUDA
 out-of-memory error then skips that step and halves batch_size instead of killing the run.
+
+Restart a live run from the dashboard (fresh weights or a checkpoint): wrap the loop in attempts. See docs/restart.md.
+    for attempt in steer.attempts():
+        with attempt:
+            for step, batch in enumerate(loader): ...
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ import math
 import os
 import queue
 import random
+import signal
 import sys
 import tempfile
 import threading
@@ -39,7 +45,7 @@ from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 log = logging.getLogger("steer")
-__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "Param",
+__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "attempts", "Param",
            "attach_wandb", "SteerCallback", "SteerTrainerCallback"]
 _INTEGRATIONS = {"attach_wandb", "SteerCallback", "SteerTrainerCallback"}
 
@@ -50,6 +56,11 @@ SPIKE_WINDOW, SPIKE_MIN_POINTS = 50, 20
 SPIKE_FLOOR = 0.25
 LR_KEYS = ("lr", "initial_lr", "max_lr", "min_lr")
 PROBE_SNAPSHOTS = ("cpu", "disk", "off")
+AUTHOR_FIELDS = ("author_user_id", "author_agent", "suggestion_id")
+
+
+class _Restart(BaseException):
+    """Raised by step() to unwind the user's loop to `with attempt:`. BaseException so `except Exception` misses it."""
 
 
 class Param:
@@ -93,8 +104,8 @@ class _Connection(threading.Thread):
         return f"{self.url.replace('ws', 'http', 1).removesuffix('/ws/run')}/#/runs/{self.run_id}"
 
     def run(self) -> None:
-        backoff = 1.0
-        while not self.stopping.is_set():
+        backoff, final = 1.0, False
+        while final or not self.stopping.is_set():
             try:
                 with connect(self.url, additional_headers={"Authorization": f"Bearer {self.api_key}"},
                              open_timeout=10, close_timeout=2) as ws:
@@ -118,8 +129,11 @@ class _Connection(threading.Thread):
             except Exception as e:  # network errors must never reach the training loop
                 log.warning("steer: disconnected (%s); retrying in %.0fs", e, backoff)
             self.connected.clear()
-            if self.stopping.wait(backoff):
-                return
+            if final or self.stopping.wait(backoff):
+                if final or not self.outbox:
+                    return
+                final = True  # finish() came while offline: one last try to deliver the metrics and the bye
+                continue
             backoff = min(backoff * 2, 30.0)
 
     def _pump(self, ws) -> None:
@@ -137,11 +151,15 @@ class _Connection(threading.Thread):
 
 class _Run:
     def __init__(self, *, api_key: str, server: str, run_name: str, model, optimizer, scheduler,
-                 guardrails: bool, spike_factor: float, checkpoint_dir: str, probe_snapshot: str = "cpu"):
+                 guardrails: bool, spike_factor: float, checkpoint_dir: str, probe_snapshot: str = "cpu",
+                 probe_metric: str | None = None):
         if probe_snapshot not in PROBE_SNAPSHOTS:
             raise ValueError(f"steer.init(): probe_snapshot must be one of {PROBE_SNAPSHOTS}, not {probe_snapshot!r}")
+        if probe_metric is not None and not isinstance(probe_metric, str):
+            raise TypeError(f"steer.init(): probe_metric must be a metric name (str) or None, not {probe_metric!r}")
         self.name, self.model, self.optimizer, self.scheduler = run_name, model, optimizer, scheduler
-        self.probe_snapshot = probe_snapshot
+        self.probe_snapshot, self.probe_metric = probe_snapshot, probe_metric
+        self._seen: set[str] = set()  # metric names reported so far (for the probe metric check)
         # sys.modules, not import: a script that never imported torch.distributed can't be running DDP
         dist = sys.modules.get("torch.distributed")
         self._dist = dist if dist and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1 else None
@@ -152,13 +170,17 @@ class _Run:
         self.overrides_checked = False
         self.step_num = 0
         self.paused = False
-        self.status = "finished"
+        self.status = "finished"  # what finish() reports by default (a SIGTERM makes it "crashed")
         self._points: list[dict] = []
         self._last_flush = time.monotonic()
         self._losses: deque[float] = deque(maxlen=SPIKE_WINDOW)
         self._first_losses: list[float] = []  # the run's first SPIKE_MIN_POINTS losses, never cleared
         self._probe: dict | None = None
-        self._offset = 0  # user steps consumed by probes; reported step = user step - offset
+        self._offset = 0  # reported step = user step - offset (probes consume user steps; attempts restart them)
+        self.attempt, self.restartable = 1, False  # restartable only inside `with attempt:`
+        self._restart: dict | None = None  # an accepted restart, carried out once the user's loop has unwound
+        self._initial: dict | None = None  # optimizer/scheduler/params when the first attempt began
+        self._saved: set[str] = set()  # checkpoints this process wrote: the only files a restart may load
         url = server.rstrip("/").replace("http", "ws", 1) + "/ws/run"
         self.conn = _Connection(self, url, api_key)
         if self.rank == 0:
@@ -172,7 +194,12 @@ class _Run:
                 "model_family": type(self.model).__name__ if self.model is not None else None,
                 "optimizer": type(self.optimizer).__name__ if self.optimizer is not None else None,
                 "gpu_info": _gpu_info(), "paused": self.paused,
+                "restartable": self.restartable, "attempt": self.attempt,
                 "params": {n: {"value": p.value, "schema": p.schema} for n, p in self.params.items()}}
+
+    def rehello(self) -> None:
+        if self.conn.connected.is_set():  # otherwise the next handshake's hello carries the new state
+            self.conn.send(self.hello(self.conn.run_id))
 
     def event(self, kind: str, message: str, **data) -> None:
         log.info("steer [%s] step %s: %s", kind, self.step_num, message)
@@ -204,6 +231,7 @@ class _Run:
                 self._abort_probe(e)
         else:
             self.step_num = step - self._offset
+            self._seen.update(values)
             self._points += [{"step": self.step_num, "name": n, "value": v} for n, v in values.items()]
             if self.guardrails and "loss" in values:
                 self._check_loss(values["loss"])
@@ -213,6 +241,8 @@ class _Run:
         while True:
             for cmd in cmds:
                 self._handle(cmd)
+            if self._restart is not None:
+                raise _Restart
             if not self.paused:
                 return
             self.flush_metrics()
@@ -239,6 +269,8 @@ class _Run:
         return cmds
 
     def _handle(self, cmd: dict) -> None:
+        if self._restart is not None:  # commands after a restart apply to the new attempt, in arrival order
+            return self._restart["after"].append(cmd)
         kind = cmd.get("type")
         if kind == "probe":
             return self._start_probe(cmd)
@@ -254,6 +286,8 @@ class _Run:
             self.event("resumed", f"Resumed by the {by} agent" if (by := cmd.get("author_agent")) else "Resumed")
         elif kind == "checkpoint":
             self.checkpoint()
+        elif kind == "restart":
+            self._accept_restart(cmd)
 
     def _set_param(self, cmd: dict) -> None:
         name = cmd.get("name")
@@ -311,6 +345,9 @@ class _Run:
             if unknown := {n for v in variants for n in v} - self.params.keys():
                 raise ValueError(f"Unknown parameter(s) {sorted(unknown)}")
             variants = [{n: self.params[n].validate(x) for n, x in v.items()} for v in variants]
+            if self._seen and self._probe_metric_name(self._seen) is None:  # e.g. only "acc": higher is better
+                raise ValueError(f"probes compare a loss (lower is better), and this run reports "
+                                 f"{', '.join(sorted(self._seen))}: pass steer.init(probe_metric=...) with one")
         except ValueError as e:  # pydantic's ValidationError is a ValueError
             msg = e.errors()[0]["msg"] if isinstance(e, ValidationError) else str(e)
             self.event("rejected", f"Probe refused: {msg}", probe_id=cmd.get("probe_id"))
@@ -339,13 +376,9 @@ class _Run:
         """Everything a probe rewinds, kept off the training device: CPU copies, or a temp file on disk."""
         import torch
 
-        np = sys.modules.get("numpy")
         state = {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
                  "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
-                 "py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
-                 "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-                 "np_rng": np.random.get_state() if np is not None else None,
-                 "params": {n: p.value for n, p in self.params.items()}}
+                 "params": {n: p.value for n, p in self.params.items()}, **_rng_state()}
         if self.probe_snapshot == "cpu":
             return _cpu_copy(state)
         fd, path = tempfile.mkstemp(prefix="steer-probe-", suffix=".pt")
@@ -389,21 +422,20 @@ class _Run:
         self.optimizer.load_state_dict(copy.deepcopy(snap["optimizer"]))
         if snap["scheduler"] is not None:
             self.scheduler.load_state_dict(copy.deepcopy(snap["scheduler"]))
-        random.setstate(snap["py_rng"])
-        torch.set_rng_state(snap["torch_rng"])
-        if snap["cuda_rng"] is not None:
-            torch.cuda.set_rng_state_all(snap["cuda_rng"])
-        if snap["np_rng"] is not None:
-            sys.modules["numpy"].random.set_state(snap["np_rng"])
+        _set_rng_state(snap)
         for name, value in snap["params"].items():
             self.params[name].value = value
+
+    def _probe_metric_name(self, names) -> str | None:
+        """The metric probes score on (lower is better): probe_metric, else "loss", else a name ending in "loss"."""
+        return self.probe_metric or ("loss" if "loss" in names else next((n for n in names if n.endswith("loss")), None))
 
     def _probe_step(self, step: int, values: dict[str, float]) -> None:
         p = self._probe
         k, p["k"] = p["k"], p["k"] + 1
-        loss_name = "loss" if "loss" in values else next((n for n in values if n.endswith("loss")), None)
-        if loss_name is not None:
-            p["curve"].append((k, values[loss_name]))
+        name = self._probe_metric_name(values)
+        if name in values:
+            p["curve"].append((k, values[name]))
         p["points"] += [{"step": k, "name": n, "value": v} for n, v in values.items() if math.isfinite(v)]
         if p["k"] < p["steps"]:
             return
@@ -483,7 +515,7 @@ class _Run:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         path = self.checkpoint_dir / f"{self.name}-step{self.step_num}.pt"
         state = {"step": self.step_num, "model": self.model.state_dict(),
-                 "params": {n: p.value for n, p in self.params.items()}}
+                 "params": {n: p.value for n, p in self.params.items()}, **_rng_state()}
         if self.optimizer is not None:
             state["optimizer"] = self.optimizer.state_dict()
         if self.scheduler is not None:
@@ -491,9 +523,112 @@ class _Run:
         tmp = path.with_suffix(".tmp")
         torch.save(state, tmp)
         os.replace(tmp, path)  # never leave a half-written checkpoint
+        self._saved.add(str(path))
         if announce:
             self.event("checkpoint", f"Saved {path}", path=str(path))
         return path
+
+    # ----- restart: a new attempt from fresh weights or a checkpoint, on the same run page -----
+    def begin_attempt(self) -> None:
+        if self._initial is None:
+            opt, sched = self.optimizer, self.scheduler
+            self._initial = {"optimizer": _cpu_copy(opt.state_dict()) if opt is not None else None,
+                             "scheduler": _cpu_copy(sched.state_dict()) if sched is not None else None,
+                             "params": {n: p.value for n, p in self.params.items()}}
+        if self._dist is None and not self.restartable:
+            self.restartable = True
+            self.rehello()
+
+    def end_attempt(self) -> None:
+        self.restartable = False
+        self.rehello()
+
+    def _accept_restart(self, cmd: dict) -> None:
+        """Check everything before touching the weights; the reset itself runs after the loop unwinds."""
+        source, edits = cmd.get("source", "fresh"), cmd.get("params") or {}
+        ckpt = None
+        try:
+            if self._dist is not None:
+                raise ValueError("restart isn't supported on multi-GPU (DDP) runs yet")
+            if not self.restartable:
+                raise ValueError("the script isn't inside `with attempt:` (see steer.attempts())")
+            if cmd.get("attempt") != self.attempt:
+                raise ValueError(f"it was meant for attempt {cmd.get('attempt')}, and this is attempt {self.attempt}")
+            if self.model is None:
+                raise ValueError("restarting needs model= in steer.init()")
+            if not isinstance(edits, dict) or (unknown := set(edits) - self.params.keys()):
+                raise ValueError(f"Unknown parameter(s) {sorted(unknown) if isinstance(edits, dict) else edits}")
+            edits = {n: self.params[n].validate(v) for n, v in edits.items()}
+            if source != "fresh":
+                if not isinstance(source, str) or source not in self._saved:
+                    raise ValueError(f"unknown checkpoint {source!r}: only checkpoints this run saved can be loaded")
+                import torch
+
+                # shortcut: trusts the file on disk is still the one we wrote; hash it at save time if
+                # checkpoint_dir can be shared with untrusted users (e.g. a world-writable /tmp)
+                try:  # our own file, so weights_only=False is safe (it holds the RNG states)
+                    ckpt = torch.load(source, map_location="cpu", weights_only=False)
+                except Exception as e:
+                    raise ValueError(f"couldn't load checkpoint {source}: {e}") from None
+        except ValueError as e:  # pydantic's ValidationError is a ValueError
+            msg = e.errors()[0]["msg"] if isinstance(e, ValidationError) else str(e)
+            self.event("info", f"Restart refused: {msg}")
+            return self.rehello()  # the server stopped offering Restart when it sent this one
+        self._restart = {"cmd": cmd, "source": source, "edits": edits, "ckpt": ckpt, "after": []}
+
+    def restart(self) -> None:
+        r, self._restart = self._restart, None
+        cmd, edits = r["cmd"], r["edits"]
+        reset_opt = bool(cmd.get("reset_optimizer", True))
+        snap = r["ckpt"] or self._initial
+        before = {n: p.value for n, p in self.params.items()}
+        note = ""
+        if r["ckpt"] is None:
+            covered, model = set(), self.model
+            for m in model.modules():
+                if callable(getattr(m, "reset_parameters", None)):
+                    m.reset_parameters()
+                    covered |= {id(t) for t in m.parameters(recurse=False)}
+            if missed := [n for n, t in model.named_parameters() if id(t) not in covered]:
+                note = f"; kept {', '.join(missed)} (no reset_parameters() in their layer)"
+        else:
+            self.model.load_state_dict(snap["model"])
+            _set_rng_state(snap)
+        if self.optimizer is not None:
+            sd = copy.deepcopy(snap.get("optimizer") or self._initial["optimizer"])  # its lr matches the scheduler's
+            if reset_opt:
+                sd["state"] = copy.deepcopy(self._initial["optimizer"]["state"])
+            elif r["ckpt"] is None:  # keep: fresh weights keep the current state, a checkpoint keeps its own
+                sd["state"] = self.optimizer.state_dict()["state"]
+            self.optimizer.load_state_dict(sd)
+        if self.scheduler is not None:
+            self.scheduler.load_state_dict(copy.deepcopy(snap.get("scheduler") or self._initial["scheduler"]))
+        # The optimizer now holds the values in `snap`; move it to the current values plus the edits.
+        for name, p in self.params.items():
+            p.value = snap["params"].get(name, before[name])
+            if (new := edits.get(name, before[name])) != p.value:
+                self._assign(name, new)
+        self._losses.clear()
+        self._first_losses.clear()
+        self.paused = False
+        self.flush_metrics()
+        self.attempt += 1
+        self.step_num = start = self.step_num + 1
+        self._offset = -start
+        authors = {k: cmd[k] for k in AUTHOR_FIELDS if cmd.get(k) is not None}
+        changes = {n: [before[n], v] for n, v in edits.items()}
+        origin = "fresh weights" if r["ckpt"] is None else f"checkpoint {r['source']}"
+        msg = f"Attempt {self.attempt} started from {origin}" + "".join(
+            f"; {n} {old} → {new}" for n, (old, new) in changes.items()) + (
+            "" if reset_opt else "; optimizer state kept") + note
+        self.event("attempt", msg, number=self.attempt, start_step=start, source=r["source"],
+                   param_changes=changes, reset_optimizer=reset_opt, **authors)
+        for n, (old, new) in changes.items():
+            self.conn.send({"type": "change_applied", "step": start, "name": n, "old": old, "new": new,
+                            "restart": True, **{k: cmd.get(k) for k in AUTHOR_FIELDS}})
+        self.rehello()
+        for c in r["after"]:
+            self._handle(c)
 
     def finish(self, status: str) -> None:
         if (p := self._probe) is not None:  # the loop ended mid-probe: don't leave the model in a branch's state
@@ -524,6 +659,23 @@ def _cpu_copy(x):
     return copy.deepcopy(x)
 
 
+def _rng_state() -> dict:
+    torch, np = sys.modules["torch"], sys.modules.get("numpy")
+    return {"py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "np_rng": np.random.get_state() if np is not None else None}
+
+
+def _set_rng_state(snap: dict) -> None:
+    torch = sys.modules["torch"]
+    random.setstate(snap["py_rng"])
+    torch.set_rng_state(snap["torch_rng"])
+    if snap["cuda_rng"] is not None:
+        torch.cuda.set_rng_state_all(snap["cuda_rng"])
+    if snap["np_rng"] is not None:
+        sys.modules["numpy"].random.set_state(snap["np_rng"])
+
+
 def _branch_result(params: dict, curve: list[tuple[int, float]]) -> dict:
     losses = [loss for _, loss in curve]
     k = max(1, len(losses) // 10)  # compare averages of the ends: single batches are too noisy
@@ -549,9 +701,11 @@ _run: _Run | None = None
 
 def init(api_key: str | None = None, server: str | None = None, run_name: str | None = None, *,
          model=None, optimizer=None, scheduler=None, guardrails: bool = True, spike_factor: float = 3.0,
-         checkpoint_dir: str = "checkpoints", probe_snapshot: str = "cpu") -> None:
+         checkpoint_dir: str = "checkpoints", probe_snapshot: str = "cpu", probe_metric: str | None = None) -> None:
     """Connect this process to Steer. Pass model/optimizer/scheduler to enable checkpoints and lr control.
     probe_snapshot: where a probe keeps its rewind point: "cpu" (default), "disk" (a temp file) or "off" (no probes).
+    probe_metric: the metric (lower is better) probes compare; default "loss", else a name ending in "loss",
+    else the first metric reported.
     Under DDP, call this after torch.distributed.init_process_group() on every rank."""
     global _run
     api_key = api_key or os.getenv("STEER_API_KEY")
@@ -563,9 +717,10 @@ def init(api_key: str | None = None, server: str | None = None, run_name: str | 
     _run = _Run(api_key=api_key, server=server or os.getenv("STEER_SERVER", "http://localhost:8000"),
                 run_name=run_name or time.strftime("run-%Y%m%d-%H%M%S"), model=model, optimizer=optimizer,
                 scheduler=scheduler, guardrails=guardrails, spike_factor=spike_factor,
-                checkpoint_dir=checkpoint_dir, probe_snapshot=probe_snapshot)
+                checkpoint_dir=checkpoint_dir, probe_snapshot=probe_snapshot, probe_metric=probe_metric)
     atexit.unregister(finish)  # a re-init must not stack hooks
     atexit.register(finish)
+    _install_sigterm()
     if getattr(sys.excepthook, "_steer", False):
         return
     previous_hook = sys.excepthook
@@ -576,6 +731,34 @@ def init(api_key: str | None = None, server: str | None = None, run_name: str | 
 
     _crash_hook._steer = True
     sys.excepthook = _crash_hook
+
+
+def _install_sigterm() -> None:
+    """Close the run as crashed on SIGTERM (e.g. a Slurm time limit) instead of leaving it "disconnected"."""
+    if threading.current_thread() is not threading.main_thread():
+        return  # signal.signal only works in the main thread
+    previous = signal.getsignal(signal.SIGTERM)
+    if previous is signal.SIG_IGN or getattr(previous, "_steer", False):
+        return
+
+    def _on_sigterm(signum, frame):
+        if _run is not None:
+            _run.event("info", "stopped by SIGTERM (e.g. a Slurm time limit)")
+        if callable(previous):
+            try:
+                previous(signum, frame)
+            except BaseException:  # the script's handler exits (sys.exit, KeyboardInterrupt...)
+                finish("crashed")
+                raise
+            if _run is not None:  # it returned: the script stops gracefully (e.g. Lightning) and closes the run
+                _run.status = "crashed"  # later, still as cut short, even if it exits 0
+            return
+        finish("crashed")
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)  # die of the signal, so the exit status is the usual one
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    _on_sigterm._steer = True
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 def _require_run() -> _Run:
@@ -610,8 +793,7 @@ def param(name: str, default: Any, *, min: float | None = None, max: float | Non
             raise ValueError(f"STEER_OVERRIDES: bad value for {name!r}: {e.errors()[0]['msg']}") from None
         run._assign(name, new)  # same path as a live change, so the optimizer and scheduler follow
         run.event("override", f"{name} = {new} (from STEER_OVERRIDES; the script's default is {default})")
-    if run.conn.connected.is_set():
-        run.conn.send(run.hello(run.conn.run_id))  # re-hello registers the new param on the server
+    run.rehello()  # registers the new param on the server
     return p
 
 
@@ -632,6 +814,37 @@ def checkpoint() -> Path | None:
     return _require_run().checkpoint()
 
 
+class Attempt:
+    """One try at the training loop. `with attempt:` lets a restart from the dashboard end it early."""
+
+    def __init__(self, run: _Run):
+        self._run, self.number = run, run.attempt
+
+    def __enter__(self) -> Attempt:
+        self._run.begin_attempt()
+        return self
+
+    def __exit__(self, kind, exc, tb) -> bool:
+        if kind is _Restart:
+            return True  # the generator resets and yields the next attempt
+        self._run.end_attempt()
+        return False
+
+
+def attempts():
+    """Yield attempts until one ends without a restart. Build the data loader inside the loop:
+        for attempt in steer.attempts():
+            with attempt:
+                for step, batch in enumerate(loader): ...
+    Under DDP, restarts aren't supported and this yields once."""
+    run = _require_run()
+    while True:
+        yield Attempt(run)
+        if run._restart is None:
+            return
+        run.restart()
+
+
 @contextmanager
 def oom_guard(halve: str = "batch_size"):
     """Wrap one training step. A CUDA out-of-memory error skips the step and halves the `halve` param (read its
@@ -649,12 +862,13 @@ def oom_guard(halve: str = "batch_size"):
         raise torch.cuda.OutOfMemoryError(oom)
 
 
-def finish(status: str = "finished") -> None:
+def finish(status: str | None = None) -> None:
+    """End the run: "finished" by default, or "crashed" after a SIGTERM."""
     global _run
     run, _run = _run, None
     if run is not None:
         try:
-            run.finish(status)
+            run.finish(status or run.status)
         except Exception:
             log.exception("steer: error while finishing")
 
