@@ -11,8 +11,9 @@ from sqlalchemy.orm import Session
 
 from . import auth, policy
 from .agents import runtime, suggestion_out
+from .agents.base import fmt, restart_source
 from .agents.experimenter import probe_out
-from .bus import bus, commands_for, kick, live_runs, send_to_run
+from .bus import bus, commands_for, kick, live_runs, restart_pending, restartable, send_to_run
 from .db import (ApiKey, Change, Journal, Metric, Param, Probe, Project, ProjectMember, Run, Suggestion,
                  User, UserSession, get_db, now)
 
@@ -262,7 +263,8 @@ def run_detail(db: Session, run: Run, role: str | None) -> dict:
     params = db.scalars(select(Param).where(Param.run_id == run.id).order_by(Param.name))
     return {**_run_out(run, impact_by_run(db, Run.id == run.id).get(run.id)), "role": role,
             "policy": policy.load(run.policy).model_dump(),
-            "params": [{"name": p.name, "value": p.current_value, "schema": p.json_schema} for p in params]}
+            "params": [{"name": p.name, "value": p.current_value, "schema": p.json_schema} for p in params],
+            "restartable": run.id in restartable and run.id not in restart_pending}
 
 
 def metrics_of(db: Session, run: Run, after_step: int) -> dict[str, list]:
@@ -367,13 +369,81 @@ async def undo_change(run_id: int, change_id: int, user: User = Depends(auth.cur
     if not await send_to_run(run_id, commands_for("set_param", {"name": c.param, "value": c.old_value},
                                                   author_user_id=user.id)):
         raise HTTPException(409, "Run is not connected")
-    j = Journal(run_id=run_id, step=run.current_step, agent="steer", kind="undo", data={"change_id": c.id},
-                message=f"{user.email} undid change #{c.id}: {c.param} {c.new_value} → {c.old_value}")
+    _audit(db, run, "undo", f"{user.email} undid change #{c.id}: {c.param} {c.new_value} → {c.old_value}",
+           {"change_id": c.id})
+    return {"queued": True}
+
+
+def _audit(db: Session, run: Run, kind: str, message: str, data: dict) -> None:
+    """A journal entry for something a person did, also shown live on the dashboards."""
+    j = Journal(run_id=run.id, step=run.current_step, agent="steer", kind=kind, message=message, data=data)
     db.add(j)
     db.commit()
-    bus.publish(run_id, {"type": "agent", "entry": {
+    bus.publish(run.id, {"type": "agent", "entry": {
         "id": j.id, "step": j.step, "agent": j.agent, "kind": j.kind, "message": j.message, "data": j.data,
         "created_at": j.created_at.isoformat()}})
+
+
+class RestartIn(BaseModel):
+    source: str = Field("fresh", min_length=1, max_length=1000)  # "fresh" or a checkpoint path from the journal
+    params: dict[str, ParamValue] = {}
+    reset_optimizer: bool = True
+
+
+def _restart_attempt(db: Session, run_id: int, attempt: int | None = None) -> int:
+    """The run's current attempt if it can restart now (409 otherwise). `attempt`: what a suggestion was made for."""
+    if run_id not in live_runs:
+        raise HTTPException(409, "Run is not connected")
+    if run_id in restart_pending:
+        raise HTTPException(409, "A restart is already on its way")
+    current = restartable.get(run_id)
+    if current is None:
+        raise HTTPException(409, "This run can't restart: its training loop isn't inside steer.attempts()")
+    if attempt is not None and attempt != current:
+        raise HTTPException(409, f"This restart was suggested for attempt {attempt}; the run is on attempt {current}")
+    if db.scalar(select(Probe.id).where(Probe.run_id == run_id, Probe.status.in_(("pending", "running"))).limit(1)):
+        raise HTTPException(409, "A probe is running; restart after it finishes")
+    return current
+
+
+_SCHEMA_TYPES = {"number": (int, float), "integer": (int,), "boolean": (bool,), "string": (str,)}
+
+
+def _schema_error(value: Any, schema: dict) -> str | None:
+    """Why the SDK's param schema (type, minimum, maximum) would refuse this value, or None."""
+    types = _SCHEMA_TYPES.get(schema.get("type"))
+    if types and (not isinstance(value, types) or isinstance(value, bool) != (bool in types)):
+        return f"must be of type {schema['type']}"
+    lo, hi = schema.get("minimum"), schema.get("maximum")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and \
+            ((lo is not None and value < lo) or (hi is not None and value > hi)):
+        return f"{fmt(value)} is outside [{lo}, {hi}]"
+    return None
+
+
+@router.post("/runs/{run_id}/restart", status_code=202)
+async def restart_run(run_id: int, body: RestartIn, user: User = Depends(auth.current_user),
+                      db: Session = Depends(get_db)):
+    run = _get_run(db, user, run_id, "controller")
+    attempt = _restart_attempt(db, run_id)
+    for name, value in body.params.items():
+        if not (param := db.get(Param, (run_id, name))):
+            raise HTTPException(422, f"Unknown parameter {name!r}")
+        if error := _schema_error(value, param.json_schema or {}):
+            raise HTTPException(422, f"{name}: {error}")  # the SDK would refuse it after the audit said "restarted"
+    if body.source != "fresh" and not any(
+            isinstance(j.data, dict) and body.source in (j.data.get("path"), j.data.get("checkpoint"))
+            for j in db.scalars(select(Journal).where(Journal.run_id == run_id,
+                                                      Journal.kind.in_(("checkpoint", "guardrail"))))):
+        raise HTTPException(422, "Unknown checkpoint: restart from fresh weights or one of this run's checkpoints")
+    args = {"attempt": attempt, "source": body.source, "params": body.params, "reset_optimizer": body.reset_optimizer}
+    if not await send_to_run(run_id, commands_for("restart", args, author_user_id=user.id)):
+        raise HTTPException(409, "Run is not connected")
+    restart_pending.add(run_id)
+    edits = "".join(f", {k} → {fmt(v)}" for k, v in body.params.items())
+    keep = "" if body.reset_optimizer else ", keeping the optimizer state"
+    _audit(db, run, "restart", f"{user.email} restarted the run: attempt {attempt + 1} from "
+                               f"{restart_source(body.source)}{edits}{keep}", args)
     return {"queued": True}
 
 
@@ -441,6 +511,8 @@ async def resolve_suggestion(run_id: int, suggestion_id: int, decision: Literal[
 
 async def resolve(db: Session, run: Run, s: Suggestion, decision: str, resolved_by: int | None, **author) -> dict:
     """Apply or dismiss a pending suggestion (dashboard and phone buttons). `author` attributes the SDK command."""
+    if decision == "apply" and s.action == "restart":  # before claiming: a refused restart stays pending
+        _restart_attempt(db, run.id, s.args.get("attempt", 0))
     # Claim it atomically first, so a phone tap and a dashboard click can't both apply it.
     claimed = db.execute(update(Suggestion).where(Suggestion.id == s.id, Suggestion.status == "pending").values(
         status="applied" if decision == "apply" else "dismissed", resolved_by=resolved_by, resolved_at=now()))
@@ -455,6 +527,8 @@ async def resolve(db: Session, run: Run, s: Suggestion, decision: str, resolved_
             s.status, s.resolved_by, s.resolved_at = "pending", None, None
             db.commit()
             raise HTTPException(409, "Run is not connected")
+        if s.action == "restart":
+            restart_pending.add(run.id)
         # The agent's other open suggestions were alternatives to this one, or are now out of date.
         others = db.scalars(select(Suggestion).where(Suggestion.run_id == run.id, Suggestion.agent == s.agent,
                                                      Suggestion.status == "pending")).all()

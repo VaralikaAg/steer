@@ -2,14 +2,15 @@
 import hashlib
 import os
 import secrets
+import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .db import ApiKey, ProjectMember, User, UserSession, get_db, now
@@ -40,21 +41,35 @@ def verify_password(user: User | None, password: str) -> bool:
 
 
 # shortcut: in-memory per-process limiter; move to the DB/Redis if the server ever runs >1 instance.
-_attempts: dict[str, deque] = defaultdict(deque)
+_attempts: dict[str, deque] = {}
 LOGIN_LIMIT, LOGIN_WINDOW = 5, 60.0
 
 
+_limit_lock = threading.Lock()  # login is a sync route, so threadpool threads share these stores
+
+
+def rate_limit(store: dict, key, limit: int, window: float, error: str) -> None:
+    """Sliding window per key. Each call drops keys with nothing left in the window, so the store only holds the
+    last window's keys (a long-lived server doesn't grow forever)."""
+    with _limit_lock:
+        t = time.monotonic()
+        for k in [k for k, q in store.items() if t - q[-1] > window]:  # every stored deque is non-empty
+            del store[k]
+        q = store.setdefault(key, deque())
+        while q and t - q[0] > window:
+            q.popleft()
+        if len(q) >= limit:
+            raise HTTPException(429, error)
+        q.append(t)
+
+
 def check_rate_limit(ip: str, email: str) -> None:
-    q, t = _attempts[f"{ip}|{email}"], time.monotonic()
-    while q and t - q[0] > LOGIN_WINDOW:
-        q.popleft()
-    if len(q) >= LOGIN_LIMIT:
-        raise HTTPException(429, "Too many login attempts, try again in a minute")
-    q.append(t)
+    rate_limit(_attempts, f"{ip}|{email}", LOGIN_LIMIT, LOGIN_WINDOW, "Too many login attempts, try again in a minute")
 
 
 def create_session(db: Session, user: User, user_agent: str) -> str:
     token = secrets.token_urlsafe(32)
+    db.execute(delete(UserSession).where(UserSession.expires_at < now()))  # nothing else ever removes them
     db.add(UserSession(user_id=user.id, token_hash=sha256(token), user_agent=user_agent[:255],
                        expires_at=now() + timedelta(days=SESSION_DAYS)))
     db.commit()

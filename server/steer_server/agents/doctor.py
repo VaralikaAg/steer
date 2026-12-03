@@ -20,7 +20,8 @@ You get a summary of one run. Diagnose what is happening to it, citing the numbe
 four candidate fixes as changes to its live parameters, best first. Only use parameters listed as live,
 and keep every value inside its allowed range. Consider the optimizer: SGD tolerates far higher learning
 rates than Adam/AdamW. If lessons from earlier runs apply, use them and say so. If the run looks healthy, say so
-and propose no fixes. Call propose_fixes exactly once."""
+and propose no fixes. Only if the summary says the run can restart, and it can't recover in place, set restart.
+Call propose_fixes exactly once."""
 
 
 def _tool(param_names: list[str]) -> dict:
@@ -33,7 +34,9 @@ def _tool(param_names: list[str]) -> dict:
                 "type": "object", "required": ["param", "value", "rationale"], "properties": {
                     "param": {"type": "string", "enum": param_names},
                     "value": {"description": "The new value, inside the parameter's allowed range."},
-                    "rationale": {"type": "string", "description": "One sentence on why this should help."}}}}}}}}
+                    "rationale": {"type": "string", "description": "One sentence on why this should help."}}}},
+            "restart": {"type": "boolean", "description": "True only if the run can't recover in place (e.g. the "
+                        "network is dead) and should start over from fresh weights with the first fix."}}}}}
 
 
 def _adapter(schema: dict) -> TypeAdapter:
@@ -85,7 +88,10 @@ def curve(points: list[tuple[int, float]]) -> str:
 def prompt(snap: dict, history: dict, trigger: str) -> str:
     lines = [f"Run {snap['name']!r}: model {snap['model_family'] or 'unknown'}, optimizer "
              f"{snap['optimizer'] or 'unknown'}, at step {snap['step']}, status {snap['status']}.",
-             f"Why you were called: {trigger}", "", "Live parameters (name = value, allowed range):"]
+             f"Why you were called: {trigger}"]
+    if snap.get("attempt"):
+        lines.append(f"This is attempt {snap['attempt']}; the run can restart from fresh weights.")
+    lines += ["", "Live parameters (name = value, allowed range):"]
     for name, p in snap["params"].items():
         s = p["schema"]
         lines.append(f"- {name} = {fmt(p['value'])} ({s.get('type')}, min {s.get('minimum')}, max {s.get('maximum')})")
@@ -116,8 +122,11 @@ class Doctor(Agent):
     def __init__(self) -> None:
         super().__init__()
         self.lock = asyncio.Lock()
-        self.last_step = -MIN_STEPS_BETWEEN
         self.said_off = False
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_step = -MIN_STEPS_BETWEEN
 
     @on("wake")
     async def diagnose(self, msg, run):
@@ -140,8 +149,12 @@ class Doctor(Agent):
             if not snap["params"]:
                 return await run.say(self.name, "This run has no live parameters, so I can't change anything.",
                                      kind="info")
-            diagnosis, fixes = await self._ask(snap, run.history, msg["reason"])
+            diagnosis, fixes, restart = await self._ask(snap, run.history, msg["reason"])
             await run.say(self.name, diagnosis, kind="diagnosis", data={"fixes": fixes})
+            if restart and (attempt := run.attempt):  # always a card for a person (see policy.check)
+                params = {fixes[0]["param"]: fixes[0]["value"]} if fixes else {}
+                return await run.act(self.name, "restart", diagnosis, attempt=attempt, source="fresh",
+                                     params=params, reset_optimizer=True)
             if len(fixes) > 1 and any(a.name == "experimenter" for a in run.agents):
                 # Several candidates: let the Experimenter test them from the current state instead of guessing.
                 return await run.wake("experimenter", diagnosis, fixes=fixes, diagnosis=diagnosis)
@@ -149,7 +162,7 @@ class Doctor(Agent):
                 return await run.act(self.name, "resume", diagnosis)
             await run.apply_fixes(self.name, fixes)
 
-    async def _ask(self, snap: dict, history: dict, trigger: str) -> tuple[str, list[dict]]:
+    async def _ask(self, snap: dict, history: dict, trigger: str) -> tuple[str, list[dict], bool]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM},
                                           {"role": "user", "content": prompt(snap, history, trigger)}]
         tool = _tool(list(snap["params"]))
@@ -159,7 +172,7 @@ class Doctor(Agent):
             try:
                 if call is None:
                     raise ValueError("you did not call propose_fixes")
-                return validate(call, snap["params"])
+                return *validate(call, snap["params"]), call.get("restart") is True
             except ValueError as e:
                 if attempt:
                     raise RuntimeError(f"the model's answer was invalid twice ({e})") from None

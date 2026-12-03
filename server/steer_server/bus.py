@@ -45,6 +45,9 @@ def kick(project_id: int, user_id: int) -> None:
 
 # run_id -> the SDK's live WebSocket
 live_runs: dict[int, WebSocket] = {}
+# run_id -> its current attempt, while the SDK says it can restart (inside `with attempt:`, not DDP); set by hello
+restartable: dict[int, int] = {}
+restart_pending: set[int] = set()  # a restart was sent; cleared by the SDK's next hello
 
 
 def commands_for(action: str, args: dict, resume: bool = False, **author) -> list[dict]:

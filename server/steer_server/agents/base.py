@@ -10,7 +10,8 @@
 
 Handlers get every bus message of their event type ("metrics", "event", "change_applied", "status") plus
 "wake" when another agent calls `run.wake(name, reason)`. Every action goes through `policy.check()`:
-allowed actions reach the training process, the rest become suggestion cards for a person.
+allowed actions reach the training process, the rest become suggestion cards for a person. When the run
+restarts (an `attempt` event), its history is cleared and every agent's `reset()` drops per-attempt state.
 """
 import asyncio
 import logging
@@ -18,12 +19,13 @@ import math
 import os
 import time
 from collections import defaultdict, deque
+from pathlib import PureWindowsPath
 from typing import Any
 
 from sqlalchemy import select
 
 from .. import memory, notify, policy
-from ..bus import bus, commands_for, send_to_run
+from ..bus import bus, commands_for, restartable, send_to_run
 from ..db import Change, Journal, Metric, Param, Run, SessionLocal, Suggestion
 
 log = logging.getLogger("steer.agents")
@@ -53,12 +55,23 @@ class Agent:
             if event := getattr(fn, "_steer_event", None):
                 self.handlers[event].append(getattr(self, attr))
 
+    def reset(self) -> None:
+        """The run restarted (a new attempt): drop state about the old attempt, e.g. cooldowns."""
+
 
 def fmt(v: Any) -> str:
     return f"{v:.4g}" if isinstance(v, float) else str(v)
 
 
+def restart_source(source: str) -> str:
+    return "fresh weights" if source == "fresh" else f"checkpoint {PureWindowsPath(source).name}"  # either separator
+
+
 def describe(action: str, args: dict, done: bool, resume: bool = False) -> str:
+    if action == "restart":
+        edits = ", ".join(f"{k} {fmt(v)}" for k, v in args["params"].items())
+        return (f"{'Restarted' if done else 'Restart'} the run from {restart_source(args['source'])}"
+                + (f" with {edits}" if edits else ""))
     if action == "set_param":
         text = f"Set {args['name']} to {fmt(args['value'])}"
         return text + " and resumed the run" if resume else text
@@ -85,6 +98,11 @@ class RunContext:
         self.queue: asyncio.Queue | None = None
 
     # ----- observe -----
+    @property
+    def attempt(self) -> int | None:
+        """The run's current attempt, or None if it can't restart."""
+        return restartable.get(self.run_id)
+
     def latest(self, metric: str, default: float | None = None) -> float | None:
         h = self.history.get(metric)
         return h[-1][1] if h else default
@@ -106,6 +124,7 @@ class RunContext:
                 "project_id": run.project_id, "lessons": memory.lessons_for(db, run),
                 "name": run.name, "model_family": run.model_family, "optimizer": run.optimizer,
                 "status": run.status, "step": run.current_step, "policy": policy.load(run.policy),
+                "attempt": self.attempt,
                 "params": {p.name: {"value": p.current_value, "schema": p.json_schema} for p in params},
                 "changes": [{"step": c.step, "param": c.param, "old": c.old_value, "new": c.new_value,
                              "by": c.author_agent or "a person"} for c in reversed(changes)],
@@ -196,8 +215,12 @@ class RunContext:
         with SessionLocal() as db:
             run = db.get(Run, self.run_id)
             self.step, self.status = run.current_step, run.status
+            # only the current attempt: an older attempt's tail would look like a jump (e.g. a false "rising")
+            start = db.scalar(select(Journal.step).where(Journal.run_id == self.run_id, Journal.agent == "sdk",
+                                                         Journal.kind == "attempt").order_by(Journal.id.desc()).limit(1))
             rows = db.execute(select(Metric.name, Metric.step, Metric.value)
-                              .where(Metric.run_id == self.run_id, Metric.step > run.current_step - HISTORY_POINTS)
+                              .where(Metric.run_id == self.run_id,
+                                     Metric.step > max(run.current_step - HISTORY_POINTS, (start or 0) - 1))
                               .order_by(Metric.step))
             for name, step, value in rows:
                 self.history[name].append((step, value))
@@ -216,6 +239,10 @@ class RunContext:
                             h.append((p["step"], p["value"]))
                 elif kind == "status":
                     self.status = msg["status"]
+                elif kind == "event" and msg.get("kind") == "attempt":  # a restart: nothing carries over
+                    self.history.clear()
+                    for agent in self.agents:
+                        agent.reset()
                 if kind != "probe_metrics":  # those count branch steps from 0
                     self.step = max(self.step, int(msg.get("step") or 0))
                 if kind in DISPATCHED:

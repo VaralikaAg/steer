@@ -104,3 +104,20 @@ def test_share_token_cannot_write(client, run):
     as_cookie = TestClient(app, cookies={"steer_session": token})
     assert as_cookie.put(f"/api/runs/{run_id}/policy", json={}).status_code == 401
     assert public.post(f"/api/share/{token}", json={}).status_code == 405
+
+
+def test_share_hides_paths_and_odd_emails(client, run):
+    _, _, run_id = run
+    with SessionLocal() as db:
+        db.add_all([Journal(run_id=run_id, step=3, agent="sdk", kind="checkpoint",
+                            message="Saved /home/alice.smith/secret/ckpt/r-step5.pt",
+                            data={"path": "/home/alice.smith/secret/ckpt/r-step5.pt"}),
+                    Journal(run_id=run_id, step=4, agent="steer", kind="restart",
+                            message="john!doe@corp.com and o'brien@corp.com restarted it, see https://example.org/a/b",
+                            data={"source": "C:\\Users\\alice\\ckpt\\r-step5.pt"})])
+        db.commit()
+    token = _share(client, run_id)["token"]
+    text = TestClient(app).get(f"/api/share/{token}/journal").text
+    for leak in ("alice", "secret", "john", "brien", "corp.com"):
+        assert leak not in text, leak
+    assert "r-step5.pt" in text and "https://example.org/a/b" in text  # file names and links still read fine

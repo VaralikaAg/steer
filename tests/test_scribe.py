@@ -18,7 +18,7 @@ def _scribe(client, run_id, kind):
 
 
 def test_change_becomes_journal_line_and_lesson_the_next_run_sees(client, owner, monkeypatch):
-    _, pid, key = owner
+    email, pid, key = owner
     monkeypatch.setattr(runtime, "agent_types", [Watchdog, Scribe])
     uid = client.get("/api/auth/me").json()["id"]
     cm, run_ws, run_id = _connect(client, key)
@@ -30,7 +30,7 @@ def test_change_becomes_journal_line_and_lesson_the_next_run_sees(client, owner,
         run_ws.send_json({"type": "change_applied", "step": 200, "name": "lr", "old": 0.1, "new": 0.01,
                           "author_user_id": uid})
         line = wait_for(lambda: _scribe(client, run_id, "journal"))[0]["message"]
-        assert line.startswith("step 200: lr 0.1 → 0.01 (owner, after the Watchdog:") and "rising" in line
+        assert line.startswith(f"step 200: lr 0.1 → 0.01 ({email}, after the Watchdog:") and "rising" in line
         run_ws.send_json({"type": "metrics", "step": 300, "points": _pts(201, 301, 0.5)})
         lesson = wait_for(lambda: _scribe(client, run_id, "lesson"))[0]
         assert "Lesson saved: lr 0.1 → 0.01" in lesson["message"] and "75% lower" in lesson["message"]

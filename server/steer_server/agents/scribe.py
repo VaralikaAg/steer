@@ -73,7 +73,7 @@ def _cause_and_author(run_id: int, step: int, user_id: int | None) -> tuple[tupl
                 and_(Journal.agent == "watchdog", Journal.kind.in_(("alert", "action")))))
             .order_by(Journal.id.desc()).limit(1)).first()
         user = db.get(User, user_id) if user_id else None
-        return ((cause.agent, cause.message) if cause else None), ((user.name or user.email) if user else None)
+        return ((cause.agent, cause.message) if cause else None), (user.email if user else None)  # email: share links hide it, a display name they can't spot
 
 
 def _current_params(run_id: int) -> dict:
@@ -101,10 +101,14 @@ class Scribe(Agent):
 
     def __init__(self) -> None:
         super().__init__()
-        self.pending: list[dict] = []  # numeric changes waiting for their W after-points
+        self.reset()
         self.lessons: list[dict] = []
         self.lines: list[str] = []     # journal and lesson lines, for the post-mortem
         self.ended = False
+
+    def reset(self) -> None:
+        # shortcut: a change still being measured when the run restarts makes no lesson
+        self.pending: list[dict] = []  # numeric changes waiting for their W after-points
 
     async def _write(self, run, text: str, kind: str, data: dict | None = None) -> None:
         self.lines.append(text)
@@ -113,6 +117,8 @@ class Scribe(Agent):
     # ----- journal -----
     @on("change_applied")
     async def change(self, msg, run):
+        if msg.get("restart"):  # the SDK's attempt entry already says it; reset() dropped the open measurements
+            return
         step, param, old, new = int(msg.get("step") or 0), msg.get("name"), msg.get("old"), msg.get("new")
         loss = run.loss_name()
         points = list(run.history[loss]) if loss else []

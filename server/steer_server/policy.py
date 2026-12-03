@@ -4,6 +4,7 @@ autonomy  suggest: agents only suggest; every action waits for a person.
           approve: safety actions (pause, checkpoint) and probes within budget run on their own;
                    parameter changes wait for Apply.
           auto:    everything inside the bounds runs on its own; anything else becomes a suggestion.
+A restart always waits for a person, whatever the autonomy.
 """
 from typing import Any, Literal
 
@@ -27,6 +28,8 @@ def load(raw: dict | None) -> Policy:
 
 def check(policy: Policy, action: str, args: dict, current: dict[str, Any], actions_last_hour: int) -> str | None:
     """None if the action may run now, else why it needs a person instead."""
+    if action == "restart":  # in every autonomy mode
+        return "a restart can't be undone, so a person must approve it"
     if policy.autonomy == "suggest":
         return "autonomy is set to suggest"
     if action in SAFETY_ACTIONS:

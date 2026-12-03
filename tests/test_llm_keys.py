@@ -29,6 +29,10 @@ class Fake:
         self.bad: set[str] = set()
         self.app = FastAPI()
         self.app.post("/v1/chat/completions")(self.complete)
+        self.app.post("/hop/v1/chat/completions")(self.redirect)
+
+    async def redirect(self, request: Request):  # a public URL bouncing to an internal one (SSRF)
+        return JSONResponse({}, status_code=307, headers={"location": "/v1/chat/completions"})
 
     async def complete(self, request: Request):
         key = request.headers["authorization"].removeprefix("Bearer ")
@@ -191,7 +195,7 @@ def test_delete_key(client, owner, fake):
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:1/v1", "http://localhost/v1", "http://10.1.2.3/v1",
                                  "http://169.254.169.254/latest", "http://[::1]/v1", "http://[::ffff:127.0.0.1]/v1",
-                                 "http://0.0.0.0/v1"])
+                                 "http://0.0.0.0/v1", "http://100.100.100.200/v1", "http://100.64.1.1/v1"])
 def test_private_urls_are_blocked_when_the_flag_is_set(client, owner, fake, monkeypatch, url):
     _, pid, _ = owner
     monkeypatch.setenv("STEER_BLOCK_PRIVATE_LLM_URLS", "1")
@@ -199,6 +203,13 @@ def test_private_urls_are_blocked_when_the_flag_is_set(client, owner, fake, monk
     assert r.status_code == 422 and "private" in r.json()["detail"]
     assert _add(client, pid, fake).status_code == 422  # the fake server itself is on loopback
     assert fake.seen == []
+
+
+def test_provider_never_follows_redirects(fake):
+    provider = llm.OpenAICompatibleProvider(fake.url.replace("/v1", "/hop/v1"), PROJECT_KEY, "m")
+    with pytest.raises(Exception):
+        asyncio.run(provider.chat([{"role": "user", "content": "hi"}]))
+    assert fake.seen == []  # the redirect target was never reached
 
 
 def test_private_urls_are_allowed_without_the_flag_and_bad_schemes_never(client, owner, fake):

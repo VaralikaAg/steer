@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from cryptography.fernet import Fernet, InvalidToken
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from sqlalchemy import exists, select
 
 from .db import LlmKey, SessionLocal, now
@@ -67,7 +67,9 @@ class Provider:
 class OpenAICompatibleProvider(Provider):
     def __init__(self, base_url: str | None, api_key: str, model: str):
         self.api_key, self.model = api_key, model
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key or "none", timeout=60, max_retries=1)
+        # no redirects: a public URL must not bounce the request (and the key) to an internal one (SSRF)
+        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key or "none", timeout=60, max_retries=1,
+                                  http_client=DefaultAsyncHttpxClient(follow_redirects=False))
 
     async def chat(self, messages, tools=None, tool_choice=None) -> Reply:
         kwargs: dict = {"model": self.model, "messages": messages, "temperature": 0.2}

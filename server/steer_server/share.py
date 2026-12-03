@@ -16,7 +16,10 @@ router = APIRouter(prefix="/api")
 PUBLIC_HEADERS = {"X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer"}
 ANON = "a team member"
 # Emails reach run data through free text (e.g. "{email} asked for a check-up." in journals and suggestion reasons).
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+EMAIL = re.compile(r"[^\s@]+@[\w-]+(\.[\w-]+)+")
+# Absolute file paths (a checkpoint's) would show the machine's user name and folders: keep only the file name.
+# Not after ":", "/" or a word character, so links (https://host/a/b) and "a/b" fractions stay intact.
+PATH = re.compile(r"(?<![:/\w])(?:[A-Za-z]:)?(?:[\\/][^\s\\/]+)+[\\/]([^\s\\/]+)")
 USER_ID_KEYS = {"user_id", "author_user_id", "resolved_by"}
 
 
@@ -71,9 +74,9 @@ def shared_run(link: ShareLink = Depends(shared_link), db: Session = Depends(get
 
 
 def scrub(v: Any) -> Any:
-    """Hide people: emails become ANON and user ids are dropped. Agent names stay."""
+    """Hide people: emails become ANON, user ids are dropped, file paths shrink to their name. Agent names stay."""
     if isinstance(v, str):
-        return EMAIL.sub(ANON, v)
+        return PATH.sub(r"\1", EMAIL.sub(ANON, v))
     if isinstance(v, dict):
         return {k: scrub(x) for k, x in v.items() if k not in USER_ID_KEYS}
     if isinstance(v, list):
@@ -83,7 +86,9 @@ def scrub(v: Any) -> Any:
 
 @router.get("/share/{token}")
 def shared_detail(link: ShareLink = Depends(shared_link), run: Run = Depends(shared_run), db: Session = Depends(get_db)):
-    return {**scrub(api.run_detail(db, run, "viewer")), "share_expires_at": auth.aware(link.expires_at)}
+    # restartable: a link's readers can't restart, so the page shouldn't offer it
+    return {**scrub(api.run_detail(db, run, "viewer")), "restartable": False,
+            "share_expires_at": auth.aware(link.expires_at)}
 
 
 @router.get("/share/{token}/metrics")

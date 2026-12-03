@@ -18,6 +18,9 @@ class Watchdog(Agent):
 
     def __init__(self) -> None:
         super().__init__()
+        self.reset()
+
+    def reset(self) -> None:
         self.fired: dict[str, int] = {}  # rule -> step it last fired at
         self.since = -1  # trends only compare points after the latest parameter change
 

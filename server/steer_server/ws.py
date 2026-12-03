@@ -1,7 +1,8 @@
 """WebSockets: /ws/run for training processes (API key), /ws/dash/{run_id} for dashboards (session cookie).
 
 SDK -> server: hello, metrics, change_applied, event, bye, probe_started, probe_metrics, probe_result
-server -> SDK:  welcome, set_param, pause, resume, checkpoint, probe
+               (hello carries restartable/attempt; it is re-sent mid-connection when they change)
+server -> SDK:  welcome, set_param, pause, resume, checkpoint, probe, restart
 server -> dash: every SDK message after persistence, run status updates, and agent/suggestion/policy/probe messages
 """
 import asyncio
@@ -14,16 +15,27 @@ from sqlalchemy import select
 from sqlalchemy.exc import DataError
 
 from . import auth
-from .agents import runtime
+from .agents import runtime, suggestion_out
 from .agents.experimenter import probe_out
-from .bus import KICKED, bus, live_runs, watchers
-from .db import Change, Journal, Metric, Param, Probe, Run, SessionLocal, now
+from .bus import KICKED, bus, live_runs, restart_pending, restartable, watchers
+from .db import Change, Journal, Metric, Param, Probe, Run, SessionLocal, Suggestion, now
 
 router = APIRouter()
 log = logging.getLogger("steer.ws")
 
 # Journal kinds that move the run's status.
-STATUS_FOR_EVENT = {"paused": "paused", "resumed": "running", "guardrail": "paused"}
+STATUS_FOR_EVENT = {"paused": "paused", "resumed": "running", "guardrail": "paused", "attempt": "running"}
+
+
+def _track_restartable(run_id: int, hello: dict) -> bool:
+    restart_pending.discard(run_id)
+    """Remember the run's attempt while its SDK says it can restart. Old SDKs never say so."""
+    attempt = hello.get("attempt", 1)
+    if hello.get("restartable") is True and type(attempt) is int and attempt > 0:
+        restartable[run_id] = attempt
+    else:
+        restartable.pop(run_id, None)
+    return run_id in restartable
 
 
 def _hello(project_id: int, msg: dict) -> tuple[int, str]:
@@ -57,10 +69,12 @@ def _short(value, n: int = 120) -> str | None:
     return None if value is None else str(value)[:n]
 
 
-def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None]:
-    """Store one SDK message. Returns the run's new status if it changed, and the probe row if one changed."""
+def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None, list[dict]]:
+    """Store one SDK message. Returns the run's new status if it changed, the probe row if one changed, and the
+    suggestions it dismissed."""
     kind, step = msg.get("type"), int(msg.get("step") or 0)
     status = probe = None
+    dismissed: list = []
     with SessionLocal() as db:
         run = db.get(Run, run_id)
         run.current_step = max(run.current_step, step)
@@ -81,6 +95,11 @@ def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None]:
             db.add(Journal(run_id=run_id, step=step, agent="sdk", kind=ev,
                            message=str(msg.get("message", ""))[:2000], data=msg.get("data")))
             status = STATUS_FOR_EVENT.get(ev)
+            if ev == "attempt":  # a restart: the old attempt's open suggestions no longer apply
+                for s in db.scalars(select(Suggestion).where(Suggestion.run_id == run_id,
+                                                             Suggestion.status == "pending")):
+                    s.status, s.resolved_at = "dismissed", now()
+                    dismissed.append(s)
         elif kind == "bye":
             status = "crashed" if msg.get("status") == "crashed" else "finished"
             run.ended_at = now()
@@ -103,7 +122,7 @@ def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None]:
         if status:
             run.status = status
         db.commit()
-    return status, probe
+        return status, probe, [suggestion_out(s) for s in dismissed]
 
 
 def _disconnected(run_id: int) -> None:
@@ -137,7 +156,8 @@ async def run_socket(ws: WebSocket):
         if old is not None:  # a stale socket from before a reconnect
             await old.close()
         await ws.send_json({"type": "welcome", "run_id": run_id})
-        bus.publish(run_id, {"type": "status", "status": status, "live": True})
+        bus.publish(run_id, {"type": "status", "status": status, "live": True,
+                             "restartable": _track_restartable(run_id, hello)})
         runtime.start(run_id)
         while True:
             raw = await ws.receive_text()
@@ -145,9 +165,10 @@ async def run_socket(ws: WebSocket):
                 msg = _loads(raw)
                 if msg.get("type") == "hello":  # params registered after connecting
                     _, status = await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
-                    bus.publish(run_id, {"type": "status", "status": status, "live": True})
+                    bus.publish(run_id, {"type": "status", "status": status, "live": True,
+                                         "restartable": _track_restartable(run_id, msg)})
                     continue
-                status, probe = await asyncio.to_thread(_persist, run_id, msg)
+                status, probe, dismissed = await asyncio.to_thread(_persist, run_id, msg)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError) as e:
                 # One malformed message (an old or buggy SDK) must not cut off the whole run: skip it.
                 log.warning("run %s: skipped a malformed message (%s: %s)", run_id, type(e).__name__, e)
@@ -155,6 +176,8 @@ async def run_socket(ws: WebSocket):
             bus.publish(run_id, msg)
             if probe:
                 bus.publish(run_id, {"type": "probe", "probe": probe})
+            for s in dismissed:
+                bus.publish(run_id, {"type": "suggestion", "suggestion": s})
             if status:
                 bus.publish(run_id, {"type": "status", "status": status, "live": msg.get("type") != "bye"})
             if msg.get("type") == "bye":
@@ -165,11 +188,13 @@ async def run_socket(ws: WebSocket):
     finally:
         if run_id is not None and live_runs.get(run_id) is ws:
             del live_runs[run_id]
+            restartable.pop(run_id, None)
+            restart_pending.discard(run_id)
             await asyncio.to_thread(_disconnected, run_id)
             with SessionLocal() as db:
                 status = db.get(Run, run_id).status
             runtime.stop(run_id, ended=status in ("finished", "crashed"))
-            bus.publish(run_id, {"type": "status", "status": status, "live": False})
+            bus.publish(run_id, {"type": "status", "status": status, "live": False, "restartable": False})
 
 
 @router.websocket("/ws/dash/{run_id}")

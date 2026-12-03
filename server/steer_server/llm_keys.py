@@ -3,8 +3,7 @@ import asyncio
 import ipaddress
 import os
 import socket
-import time
-from collections import defaultdict, deque
+from collections import deque
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -19,7 +18,7 @@ from .db import LlmKey, User, get_db
 router = APIRouter(prefix="/api")
 
 # shortcut: in-memory per-process limiter (like logins); move to the DB/Redis if the server ever runs >1 instance.
-_tests: dict[int, deque] = defaultdict(deque)
+_tests: dict[int, deque] = {}
 TEST_LIMIT, TEST_WINDOW = 5, 60.0
 
 
@@ -36,16 +35,13 @@ def _out(k: LlmKey) -> dict:
 
 
 def _rate_limit(user_id: int) -> None:
-    q, t = _tests[user_id], time.monotonic()
-    while q and t - q[0] > TEST_WINDOW:
-        q.popleft()
-    if len(q) >= TEST_LIMIT:
-        raise HTTPException(429, "Too many key tests, try again in a minute")
-    q.append(t)
+    auth.rate_limit(_tests, user_id, TEST_LIMIT, TEST_WINDOW, "Too many key tests, try again in a minute")
 
 
 async def _check_url(url: str) -> None:
-    """Hosted servers set STEER_BLOCK_PRIVATE_LLM_URLS=1 so a key's URL can't reach the server's own network (SSRF)."""
+    """Hosted servers set STEER_BLOCK_PRIVATE_LLM_URLS=1 so a key's URL can't reach the server's own network (SSRF).
+    shortcut: checked at save time only, so a host that later re-resolves to a private IP (DNS rebinding) gets
+    through; pin the checked IP in a custom httpx transport if hosted use grows beyond trusted owners."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise HTTPException(422, "The base URL must start with http:// or https://")
@@ -59,7 +55,7 @@ async def _check_url(url: str) -> None:
     for info in infos:
         ip = ipaddress.ip_address(info[4][0].split("%")[0])
         ip = getattr(ip, "ipv4_mapped", None) or ip
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        if not ip.is_global or ip.is_multicast:  # also shared (100.64/10) space, e.g. Alibaba's metadata service
             raise HTTPException(422, "This server doesn't allow AI provider URLs on private or internal networks")
 
 
