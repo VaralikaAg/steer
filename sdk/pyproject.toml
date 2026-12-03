@@ -1,6 +1,6 @@
 [project]
 name = "steer-ml"
-version = "0.1.1"
+version = "0.1.2"
 description = "Live control of ML training runs"
 readme = {text = "Steer: an agent crew that lives inside your training run. Docs and quickstart: https://github.com/VaralikaAg/steer", content-type = "text/markdown"}
 license = "MIT"

@@ -6,8 +6,7 @@ run page. Pick where to start from and, optionally, change some params. Runs tha
 
 ## The change in your script
 
-`steer.attempts()` is newer than `steer-ml` 0.1.1 on PyPI: until the next release, install the SDK from this repo
-(`pip install -e sdk`).
+`steer.attempts()` needs `steer-ml` 0.1.2 or newer (`pip install -U steer-ml`).
 
 Wrap the loop in attempts, and create the data loader **inside** it so each attempt starts a fresh epoch:
 
