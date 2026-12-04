@@ -12,13 +12,13 @@ import math
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, IntegrityError
 
 from . import auth
 from .agents import runtime, suggestion_out
 from .agents.experimenter import probe_out
 from .bus import KICKED, bus, live_runs, restart_pending, restartable, watchers
-from .db import Change, Journal, Metric, Param, Probe, Run, SessionLocal, Suggestion, now
+from .db import Change, Journal, Metric, Param, Probe, ProjectMember, Run, SessionLocal, Suggestion, now
 
 router = APIRouter()
 log = logging.getLogger("steer.ws")
@@ -79,12 +79,23 @@ def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None, list[dict
         run = db.get(Run, run_id)
         run.current_step = max(run.current_step, step)
         if kind == "metrics":
-            # NaN/inf arrive as null (see _loads); the guardrail event records them.
-            msg["points"] = [p for p in msg.get("points", []) if isinstance(p.get("value"), (int, float))
-                             and math.isfinite(p["value"])]
+            # NaN/inf arrive as null (see _loads); the guardrail event records them. The cleaned points go on to the
+            # agents too, so one odd point (a string step) is dropped here instead of breaking them.
+            points, msg["points"] = msg.get("points") or [], []
+            for p in points:
+                try:
+                    if isinstance(p.get("value"), (int, float)) and math.isfinite(p["value"]):
+                        msg["points"].append({"step": int(p["step"]), "name": str(p["name"])[:120],
+                                              "value": float(p["value"])})
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    continue
             for p in msg["points"]:
-                db.add(Metric(run_id=run_id, step=int(p["step"]), name=str(p["name"])[:120], value=float(p["value"])))
+                db.add(Metric(run_id=run_id, **p))
         elif kind == "change_applied":
+            if "author_user_id" in msg:  # anyone with the API key sends this: only a member of the project counts
+                uid = msg["author_user_id"]
+                ok = type(uid) is int and db.get(ProjectMember, (run.project_id, uid))
+                msg["author_user_id"] = uid if ok else None
             db.add(Change(run_id=run_id, step=step, param=str(msg["name"])[:120], old_value=msg.get("old"),
                           new_value=msg.get("new"), author_user_id=msg.get("author_user_id"),
                           author_agent=msg.get("author_agent"), suggestion_id=msg.get("suggestion_id")))
@@ -125,19 +136,33 @@ def _persist(run_id: int, msg: dict) -> tuple[str | None, dict | None, list[dict
         return status, probe, [suggestion_out(s) for s in dismissed]
 
 
-def _disconnected(run_id: int) -> None:
+def _disconnected(run_id: int) -> str:
+    """Returns the run's status after its SDK went away."""
     with SessionLocal() as db:
         run = db.get(Run, run_id)
         if run.status in ("running", "paused"):
             run.status = "disconnected"
             db.commit()
+        return run.status
+
+
+def _project_for_key(key: str) -> int | None:
+    with SessionLocal() as db:
+        return auth.project_for_key(db, key)
+
+
+def _dash_access(run_id: int, token: str | None) -> tuple[int, int] | None:
+    """(project_id, user_id) if this session cookie's user is a member of the run's project."""
+    with SessionLocal() as db:
+        user = auth.user_from_token(db, token)
+        run = db.get(Run, run_id)
+        return (run.project_id, user.id) if user and run and auth.role_in(db, user.id, run.project_id) else None
 
 
 @router.websocket("/ws/run")
 async def run_socket(ws: WebSocket):
     key = ws.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    with SessionLocal() as db:
-        project_id = auth.project_for_key(db, key)
+    project_id = await asyncio.to_thread(_project_for_key, key)
     if project_id is None:
         await ws.close(code=4401, reason="Invalid or revoked API key")
         return
@@ -169,7 +194,7 @@ async def run_socket(ws: WebSocket):
                                          "restartable": _track_restartable(run_id, msg)})
                     continue
                 status, probe, dismissed = await asyncio.to_thread(_persist, run_id, msg)
-            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError) as e:
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError, IntegrityError) as e:
                 # One malformed message (an old or buggy SDK) must not cut off the whole run: skip it.
                 log.warning("run %s: skipped a malformed message (%s: %s)", run_id, type(e).__name__, e)
                 continue
@@ -190,26 +215,19 @@ async def run_socket(ws: WebSocket):
             del live_runs[run_id]
             restartable.pop(run_id, None)
             restart_pending.discard(run_id)
-            await asyncio.to_thread(_disconnected, run_id)
-            with SessionLocal() as db:
-                status = db.get(Run, run_id).status
+            status = await asyncio.to_thread(_disconnected, run_id)
             runtime.stop(run_id, ended=status in ("finished", "crashed"))
             bus.publish(run_id, {"type": "status", "status": status, "live": False, "restartable": False})
 
 
 @router.websocket("/ws/dash/{run_id}")
 async def dash_socket(ws: WebSocket, run_id: int):
-    with SessionLocal() as db:
-        user = auth.user_from_token(db, ws.cookies.get(auth.COOKIE))
-        run = db.get(Run, run_id)
-        allowed = user and run and auth.role_in(db, user.id, run.project_id)
-        user_id, project_id = (user.id, run.project_id) if allowed else (None, None)
+    watcher = await asyncio.to_thread(_dash_access, run_id, ws.cookies.get(auth.COOKIE))
     await ws.accept()  # accept first: a close before accept reaches browsers as 1006, not 4403
-    if not allowed:
+    if watcher is None:
         await ws.close(code=4403)
         return
     q = bus.subscribe(run_id)
-    watcher = (project_id, user_id)
     watchers[watcher].add(q)
     # Forward bus messages; the receive task only exists to notice the browser going away.
     receiver = asyncio.create_task(ws.receive_text())

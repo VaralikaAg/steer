@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 SAFETY_ACTIONS = {"pause", "checkpoint"}
+LR_KEYS = ("lr", "initial_lr", "max_lr", "min_lr")  # learning-rate names, as the SDK treats them
 
 
 class Policy(BaseModel):
@@ -47,8 +48,8 @@ def check(policy: Policy, action: str, args: dict, current: dict[str, Any], acti
             if (lo is not None and value < lo) or (hi is not None and value > hi):
                 return f"{name} {value:g} is outside the policy bounds [{lo}, {hi}]"
             old = current.get(name)
-            if name == "lr" and not policy.lr_may_increase and isinstance(old, (int, float)) and value > old:
-                return "the policy doesn't allow raising lr"
+            if name in LR_KEYS and not policy.lr_may_increase and isinstance(old, (int, float)) and value > old:
+                return f"the policy doesn't allow raising {name}"
     if actions_last_hour >= policy.max_actions_per_hour:
         return f"the limit of {policy.max_actions_per_hour} automatic actions per hour was reached"
     return None

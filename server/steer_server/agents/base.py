@@ -172,12 +172,16 @@ class RunContext:
         current = {n: p["value"] for n, p in snap["params"].items()}
         why = policy.check(snap["policy"], action, args, current, len(self._applied))
         resume = action == "set_param" and snap["status"] == "paused"  # a fix for a paused run also resumes it
-        if why is None and await send_to_run(self.run_id, commands_for(action, args, resume, author_agent=agent)):
-            self._applied.append(now)
+        if why is None:
+            self._applied.append(now)  # reserve the slot before awaiting, so concurrent agents can't overshoot
+            if not await send_to_run(self.run_id, commands_for(action, args, resume, author_agent=agent)):
+                self._applied.remove(now)
+                why = "the run isn't connected"
+        if why is None:
             await self.say(agent, f"{describe(action, args, True, resume)}. {reason}", kind="action",
                            data={"action": action, "args": args})
             return True
-        await self.suggest(agent, action, reason, why or "the run isn't connected", **args)
+        await self.suggest(agent, action, reason, why, **args)
         return False
 
     async def apply_fixes(self, agent: str, fixes: list[dict]) -> None:
@@ -231,26 +235,32 @@ class RunContext:
             await asyncio.to_thread(self._load_history)
             while True:
                 msg = await q.get()
-                kind = msg.get("type")
-                if kind == "metrics":
-                    for p in msg["points"]:
-                        h = self.history[p["name"]]
-                        if (not h or p["step"] > h[-1][0]) and math.isfinite(p["value"]):
-                            h.append((p["step"], p["value"]))
-                elif kind == "status":
-                    self.status = msg["status"]
-                elif kind == "event" and msg.get("kind") == "attempt":  # a restart: nothing carries over
-                    self.history.clear()
-                    for agent in self.agents:
-                        agent.reset()
-                if kind != "probe_metrics":  # those count branch steps from 0
-                    self.step = max(self.step, int(msg.get("step") or 0))
-                if kind in DISPATCHED:
-                    self.dispatch(kind, msg)
+                try:
+                    self._observe(msg)
+                except Exception:  # one malformed message must not silence every agent for the rest of the run
+                    log.exception("run %s: skipped a malformed %s message", self.run_id, msg.get("type"))
         finally:
             bus.unsubscribe(self.run_id, q)
             for t in list(self._tasks):
                 t.cancel()
+
+    def _observe(self, msg: dict) -> None:
+        kind = msg.get("type")
+        if kind == "metrics":
+            for p in msg["points"]:
+                h = self.history[p["name"]]
+                if (not h or p["step"] > h[-1][0]) and math.isfinite(p["value"]):
+                    h.append((p["step"], p["value"]))
+        elif kind == "status":
+            self.status = msg["status"]
+        elif kind == "event" and msg.get("kind") == "attempt":  # a restart: nothing carries over
+            self.history.clear()
+            for agent in self.agents:
+                agent.reset()
+        if kind != "probe_metrics":  # those count branch steps from 0
+            self.step = max(self.step, int(msg.get("step") or 0))
+        if kind in DISPATCHED:
+            self.dispatch(kind, msg)
 
 
 def suggestion_out(s: Suggestion) -> dict:

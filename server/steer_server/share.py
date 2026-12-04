@@ -45,8 +45,8 @@ def list_shares(run_id: int, user: User = Depends(auth.current_user), db: Sessio
     api._get_run(db, user, run_id, "owner")
     rows = db.execute(select(ShareLink, User.email).outerjoin(User, User.id == ShareLink.created_by)
                       .where(ShareLink.run_id == run_id).order_by(ShareLink.id.desc()))
-    return [{"id": s.id, "created_at": s.created_at, "expires_at": s.expires_at, "revoked_at": s.revoked_at,
-             "created_by": email} for s, email in rows]
+    return [{"id": s.id, "created_at": s.created_at, "expires_at": auth.aware(s.expires_at),
+             "revoked_at": s.revoked_at and auth.aware(s.revoked_at), "created_by": email} for s, email in rows]
 
 
 @router.delete("/runs/{run_id}/shares/{share_id}", status_code=204)

@@ -1,8 +1,8 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { api } from './api'
 import { attemptAt, fmtStep, useAttempts } from './attempts'
-import { basename, fmtRange, paramError, restartLabel } from './format'
-import type { JournalEntry, ParamValue, RunDetail } from './types'
+import { basename, draftValue, fmtRange, isNumeric, paramDrafts, paramError, restartLabel } from './format'
+import type { JournalEntry, Param, ParamValue, RunDetail } from './types'
 import { btn, btnPrimary, btnQuiet, ErrorText, input, sectionTitle, Segmented } from './ui'
 
 const OPTIMIZER = [
@@ -56,20 +56,19 @@ function RestartForm({ run, journal, available, close }: { run: RunDetail; journ
   ].reverse()
   const [from, setFrom] = useState<'fresh' | 'checkpoint'>('fresh')
   const [path, setPath] = useState(checkpoints[0]?.[0] ?? '')
-  const [drafts, setDrafts] = useState<Record<string, string | boolean>>(() =>
-    Object.fromEntries(run.params.map((p) => [p.name, typeof p.value === 'boolean' ? p.value : String(p.value)])),
-  )
+  const [drafts, setDrafts] = useState(() => paramDrafts(run.params))
+  // The values the dialog opened with: only drafts the user changed from these are sent, so a change an agent makes meanwhile isn't reverted.
+  const [start] = useState(() => Object.fromEntries(run.params.map((p) => [p.name, p.value])))
   const [optimizer, setOptimizer] = useState<'reset' | 'keep'>('reset')
   const [confirming, setConfirming] = useState(false)
   const [state, setState] = useState<{ busy?: boolean; error?: string }>({})
 
-  const isNumeric = (t: string) => t === 'number' || t === 'integer'
   const invalid = run.params.some((p) => paramError(p, drafts[p.name]))
   // Only edited params are sent.
   const params: Record<string, ParamValue> = Object.fromEntries(
     run.params.flatMap((p) => {
-      const v = isNumeric(p.schema.type) ? Number(drafts[p.name]) : drafts[p.name]
-      return v === p.value ? [] : [[p.name, v]]
+      const v = draftValue(p, drafts[p.name])
+      return v === start[p.name] ? [] : [[p.name, v]]
     }),
   )
   const source = from === 'checkpoint' && path ? path : 'fresh'
@@ -135,35 +134,9 @@ function RestartForm({ run, journal, available, close }: { run: RunDetail; journ
                 Change parameters <span className="font-normal text-muted">(optional{Object.keys(params).length ? `, ${Object.keys(params).length} changed` : ''})</span>
               </summary>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {run.params.map((p) => {
-                  const d = drafts[p.name]
-                  const set = (v: string | boolean) => setDrafts((all) => ({ ...all, [p.name]: v }))
-                  const error = paramError(p, d)
-                  return (
-                    <label key={p.name} className="block min-w-0">
-                      <span className="font-mono text-sm text-muted">{p.name}</span>
-                      {typeof d === 'boolean' ? (
-                        <span className="mt-1 flex items-center gap-2 text-sm">
-                          <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={d} onChange={(e) => set(e.target.checked)} />
-                          Enabled
-                        </span>
-                      ) : (
-                        <input
-                          className={`${input} mt-1 font-mono`}
-                          type={isNumeric(p.schema.type) ? 'number' : 'text'}
-                          inputMode={isNumeric(p.schema.type) ? 'decimal' : undefined}
-                          step={p.schema.type === 'integer' ? 1 : 'any'}
-                          value={d}
-                          onChange={(e) => set(e.target.value)}
-                          aria-invalid={!!error}
-                        />
-                      )}
-                      {(error ?? fmtRange(p.schema)) && (
-                        <span className={`mt-1 block text-xs ${error ? 'text-bad' : 'text-muted'}`}>{error ?? fmtRange(p.schema)}</span>
-                      )}
-                    </label>
-                  )
-                })}
+                {run.params.map((p) => (
+                  <ParamField key={p.name} param={p} draft={drafts[p.name]} onChange={(v) => setDrafts((all) => ({ ...all, [p.name]: v }))} />
+                ))}
               </div>
             </details>
           )}
@@ -199,5 +172,34 @@ function RestartForm({ run, journal, available, close }: { run: RunDetail; journ
         </button>
       </div>
     </form>
+  )
+}
+
+/** One param's edit field: a checkbox for booleans, else an input, with its error or allowed range underneath. */
+export function ParamField({ param, draft, onChange }: { param: Param; draft: string | boolean; onChange: (v: string | boolean) => void }) {
+  const error = paramError(param, draft)
+  const hint = error ?? fmtRange(param.schema)
+  const numeric = isNumeric(param.schema)
+  return (
+    <label className="block min-w-0">
+      <span className="font-mono text-sm text-muted">{param.name}</span>
+      {typeof draft === 'boolean' ? (
+        <span className="mt-1 flex items-center gap-2 text-sm">
+          <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={draft} onChange={(e) => onChange(e.target.checked)} />
+          Enabled
+        </span>
+      ) : (
+        <input
+          className={`${input} mt-1 font-mono`}
+          type={numeric ? 'number' : 'text'}
+          inputMode={numeric ? 'decimal' : undefined}
+          step={param.schema.type === 'integer' ? 1 : 'any'}
+          value={draft}
+          onChange={(e) => onChange(e.target.value)}
+          aria-invalid={!!error}
+        />
+      )}
+      {hint && <span className={`mt-1 block text-xs ${error ? 'text-bad' : 'text-muted'}`}>{hint}</span>}
+    </label>
   )
 }

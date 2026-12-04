@@ -1,3 +1,4 @@
+import os
 import socket
 import threading
 import time
@@ -117,7 +118,7 @@ def test_guardrail_checkpoints_on_nan_and_does_not_pause_when_offline(tmp_path):
         run.step(i, {"loss": 1.0})
     run.step(25, {"loss": float("nan")})
     assert not run.paused
-    assert (tmp_path / "t-step25.pt").exists()
+    assert [f.name for f in tmp_path.glob("t-*-step25.pt")] == [f"t-pid{os.getpid()}-step25.pt"]
     events = [m for m in run.conn.outbox if m["type"] == "event"]
     assert events[-1]["kind"] == "guardrail" and "not paused" in events[-1]["message"]
     run.step(26, {"loss": 50.0})  # window was reset, so this isn't judged against the old baseline

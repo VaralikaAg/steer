@@ -45,8 +45,8 @@ from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 log = logging.getLogger("steer")
-__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "attempts", "Param",
-           "attach_wandb", "SteerCallback", "SteerTrainerCallback"]
+# The callbacks stay out of __all__: `from steer import *` would build them and need lightning/transformers.
+__all__ = ["init", "param", "step", "checkpoint", "finish", "oom_guard", "attempts", "Param", "attach_wandb"]
 _INTEGRATIONS = {"attach_wandb", "SteerCallback", "SteerTrainerCallback"}
 
 METRICS_FLUSH_SECONDS = 1.0
@@ -57,6 +57,9 @@ SPIKE_FLOOR = 0.25
 LR_KEYS = ("lr", "initial_lr", "max_lr", "min_lr")
 PROBE_SNAPSHOTS = ("cpu", "disk", "off")
 AUTHOR_FIELDS = ("author_user_id", "author_agent", "suggestion_id")
+# Offline buffer limits: metric points go first (a long outage at a high step rate would fill the RAM),
+# control messages (changes, probe results, events) only once the message cap is hit with no metrics left.
+MAX_BUFFERED_POINTS, MAX_BUFFERED_MESSAGES = 200_000, 100_000
 
 
 class _Restart(BaseException):
@@ -91,14 +94,22 @@ class _Connection(threading.Thread):
     def __init__(self, run: _Run, url: str, api_key: str):
         super().__init__(name="steer-connection", daemon=True)
         self.owner, self.url, self.api_key = run, url, api_key
-        self.outbox: deque[dict] = deque(maxlen=10_000)  # shortcut: oldest messages drop after long outages
+        self.outbox: deque[dict] = deque()
+        self._lock = threading.Lock()  # send() may drop a message while _pump is sending the front one
+        self._points = 0  # metric points in the outbox
         self.commands: queue.Queue[dict] = queue.Queue()
         self.connected = threading.Event()
         self.stopping = threading.Event()
         self.run_id: int | None = None
 
     def send(self, msg: dict) -> None:
-        self.outbox.append(msg)
+        with self._lock:
+            self.outbox.append(msg)
+            self._points += len(msg.get("points", ()))
+            while self.outbox and (self._points > MAX_BUFFERED_POINTS or len(self.outbox) > MAX_BUFFERED_MESSAGES):
+                old = next((m for m in self.outbox if "points" in m), self.outbox[0])  # oldest metrics first
+                self.outbox.remove(old)  # messages before `old` have no points, so none of them equals it
+                self._points -= len(old.get("points", ()))
 
     def dashboard_url(self) -> str:
         return f"{self.url.replace('ws', 'http', 1).removesuffix('/ws/run')}/#/runs/{self.run_id}"
@@ -139,8 +150,18 @@ class _Connection(threading.Thread):
     def _pump(self, ws) -> None:
         while True:
             while self.outbox:
-                ws.send(json.dumps(self.outbox[0]))
-                self.outbox.popleft()  # only drop after a successful send
+                msg = self.outbox[0]
+                try:
+                    data = json.dumps(msg)
+                except (TypeError, ValueError):  # one bad message must not block everything behind it
+                    log.exception("steer: dropped a message that can't be sent as JSON")
+                    data = None
+                if data is not None:
+                    ws.send(data)
+                with self._lock:  # only drop after a successful send, and only that message
+                    if self.outbox and self.outbox[0] is msg:
+                        self.outbox.popleft()
+                        self._points -= len(msg.get("points", ()))
             if self.stopping.is_set():
                 return
             try:
@@ -218,6 +239,7 @@ class _Run:
 
     # ----- safe point -----
     def step(self, step: int, metrics: dict[str, Any]) -> None:
+        step = int(step)  # a numpy/tensor step can't be sent as JSON
         values = {}
         for name, value in metrics.items():
             try:
@@ -314,16 +336,16 @@ class _Run:
         opt = self.optimizer
         if opt is None:
             return
-        if name == "lr" and old:
+        if name == "lr":
             # Scale rather than overwrite, so a scheduler's shape (warmup, cosine...) is kept and its
-            # next step() doesn't silently undo the change.
-            factor = new / old
+            # next step() doesn't silently undo the change. From 0 there is nothing to scale: set them.
+            scale = (lambda v: v * new / old) if old else (lambda v: new)
             for g in opt.param_groups:
-                for key in LR_KEYS:  # initial_lr/max_lr/min_lr are what LambdaLR, OneCycleLR etc. read
+                for key in LR_KEYS if old else LR_KEYS[:3]:  # initial_lr/max_lr/min_lr: what schedulers read
                     if key in g:
-                        g[key] *= factor
+                        g[key] = scale(g[key])
             if self.scheduler is not None and hasattr(self.scheduler, "base_lrs"):
-                self.scheduler.base_lrs = [b * factor for b in self.scheduler.base_lrs]
+                self.scheduler.base_lrs = [scale(b) for b in self.scheduler.base_lrs]
         elif name in opt.defaults:
             for g in opt.param_groups:
                 g[name] = new
@@ -361,6 +383,7 @@ class _Run:
                                    "step": self.step_num, "error": f"snapshot failed: {e}"})
         self._probe = {"id": cmd.get("probe_id"), "steps": steps, "variants": variants, "snap": snap,
                        "s0": self.step_num, "paused": self.paused, "deferred": [], "branches": [],
+                       "before": {n: p.value for n, p in self.params.items()},
                        "points": [], "curve": [], "k": 0}
         self.paused = False  # a paused run still probes; the pause is re-established afterwards
         self.conn.send({"type": "probe_started", "probe_id": self._probe["id"], "step": self.step_num,
@@ -396,11 +419,16 @@ class _Run:
             Path(snap["path"]).unlink(missing_ok=True)
 
     def _abort_probe(self, err: Exception) -> None:
-        """A probe step failed: report it as a failed probe and free the snapshot. The model is left as it is."""
+        """A probe step failed: report it as a failed probe and free the snapshot. The model is left as it is, but
+        the params go back to their pre-probe values, which the dashboard still shows."""
         log.error("steer: probe failed (%s)", err, exc_info=err)
         p, self._probe = self._probe, None
         self._drop_snapshot(p["snap"])
         self.paused = p["paused"]
+        for name, value in p["before"].items():
+            if self.params[name].value != value:
+                self._assign(name, value)
+        self.rehello()
         self.conn.send({"type": "probe_result", "probe_id": p["id"], "step": p["s0"], "error": f"probe failed: {err}"})
         for cmd in p["deferred"]:
             self._handle(cmd)
@@ -463,14 +491,20 @@ class _Run:
         if len(first) < SPIKE_MIN_POINTS:
             first.append(loss)
         floor = SPIKE_FLOOR * sum(first) / len(first)
-        if len(window) >= SPIKE_MIN_POINTS and loss > max(self.spike_factor * (sum(window) / len(window)), floor):
+        mean = sum(window) / len(window) if window else 0.0
+        # The ratio test only means something for positive losses (not NLL/ELBO, which can go below 0).
+        if len(window) >= SPIKE_MIN_POINTS and mean > 0 and floor > 0 and loss > max(self.spike_factor * mean, floor):
             return self._trip(f"Loss spiked to {loss:.4g} (>{self.spike_factor}x the recent mean "
                               f"{sum(window) / len(window):.4g})", loss)
         window.append(loss)
 
     def _trip(self, message: str, loss: float) -> None:
         self._losses.clear()  # re-baseline after a trip so one spike doesn't re-fire every step
-        path = self.checkpoint(announce=False)
+        try:
+            path = self.checkpoint(announce=False)
+        except Exception:  # e.g. disk full: still pause, and under DDP still reach this step's broadcast
+            log.exception("steer: guardrail checkpoint failed")
+            path = None
         connected = self.conn.connected.is_set()
         if connected:
             self.paused = True
@@ -512,8 +546,11 @@ class _Run:
             return None
         import torch
 
-        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        path = self.checkpoint_dir / f"{self.name}-step{self.step_num}.pt"
+        # The run id (or the pid while offline) keeps same-named runs sharing a folder from overwriting each other.
+        rid = self.conn.run_id
+        tag = f"run{rid}" if rid is not None else f"pid{os.getpid()}"
+        path = self.checkpoint_dir / f"{self.name}-{tag}-step{self.step_num}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)  # run_name="sweep/a" needs checkpoints/sweep/
         state = {"step": self.step_num, "model": self.model.state_dict(),
                  "params": {n: p.value for n, p in self.params.items()}, **_rng_state()}
         if self.optimizer is not None:
@@ -797,7 +834,7 @@ def param(name: str, default: Any, *, min: float | None = None, max: float | Non
     return p
 
 
-def step(step: int, **metrics: Any) -> None:
+def step(step: int, /, **metrics: Any) -> None:
     """The safe point. Logs metrics, applies queued changes, honours pause, runs guardrails."""
     run = _require_run()
     try:

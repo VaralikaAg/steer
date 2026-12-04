@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import uPlot from 'uplot'
+import { useEffect, useMemo, useState } from 'react'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtValue } from '../format'
-import { align, clippedRange, orderMetricNames, smooth, type Curve } from '../metrics'
-import { css, seriesColor, themedAxis, useTheme } from '../theme'
+import { align, clippedRange, extent, orderMetricNames, smooth, type Curve } from '../metrics'
+import { css, seriesColor, useUplot } from '../theme'
 import type { MetricsResponse, ProjectInfo, Run } from '../types'
 import { ErrorText, input, ledger, PageHeader, sectionTitle, Status, td, th } from '../ui'
 
@@ -11,61 +10,27 @@ import { ErrorText, input, ledger, PageHeader, sectionTitle, Status, td, th } fr
 const lowerIsBetter = (metric: string) => /loss|err|perplexity/i.test(metric)
 
 function OverlayChart({ curves }: { curves: Curve[] }) {
-  const el = useRef<HTMLDivElement>(null)
-  const plot = useRef<uPlot | null>(null)
-  const range = useRef<[number, number]>(undefined)
-  const { theme } = useTheme()
   const n = curves.length
   const data = useMemo(() => align(curves), [curves])
-
-  useEffect(() => {
-    const node = el.current!
-    const axis = themedAxis()
-    const u = new uPlot(
-      {
-        width: node.clientWidth,
-        height: 320,
-        legend: { show: false },
-        cursor: { y: false, points: { size: 6 } },
-        scales: { x: { time: false }, y: { range: (_u, min, max) => range.current ?? uPlot.rangeNum(min, max, 0.1, true) } },
-        axes: [
-          { ...axis, grid: { show: false } },
-          { ...axis, size: 52 },
-        ],
-        series: [
-          {},
-          ...Array.from({ length: n }, (_, i) => ({ stroke: css(seriesColor(i)), width: 2, spanGaps: true, points: { show: false } })),
-        ],
-      },
-      [[]],
-      node,
-    )
-    plot.current = u
-    const ro = new ResizeObserver(() => u.setSize({ width: node.clientWidth, height: 320 }))
-    ro.observe(node)
-    return () => {
-      ro.disconnect()
-      u.destroy()
-      plot.current = null
-    }
-  }, [n, theme])
-
-  // n/theme are deps so data is re-applied after the plot is recreated.
-  useEffect(() => {
-    range.current = clippedRange(curves.flatMap((c) => c.map((p) => p[1])))
-    plot.current?.setData(data)
-  }, [data, curves, n, theme])
-
+  const range = useMemo(() => clippedRange(curves.flatMap((c) => c.map((p) => p[1]))), [curves])
+  const { el } = useUplot(
+    () => ({
+      height: 320,
+      series: [{}, ...Array.from({ length: n }, (_, i) => ({ stroke: css(seriesColor(i)), width: 2, spanGaps: true, points: { show: false } }))],
+    }),
+    data,
+    range,
+    [n],
+  )
   return <div ref={el} className="mt-4 w-full" />
 }
 
-/** 2–3 runs of one project, one metric overlaid on a shared step axis. Route: #/compare/:projectId/:runId,runId */
-export function ComparePage({ projectId, runIds }: { projectId: string; runIds: number[] }) {
+/** 2–3 runs of one project, one metric overlaid on a shared step axis. Route: #/compare/:projectId/:runId,runId[/:metric] */
+export function ComparePage({ projectId, runIds, metric: urlMetric }: { projectId: string; runIds: number[]; metric?: string }) {
   const project = useApi<ProjectInfo>(`/api/projects/${projectId}`)
   const allRuns = useApi<Run[]>(`/api/projects/${projectId}/runs`)
   const [metrics, setMetrics] = useState<MetricsResponse[]>()
   const [error, setError] = useState<string>()
-  const [picked, setPicked] = useState<string>()
   const key = runIds.join(',')
 
   useEffect(() => {
@@ -76,6 +41,12 @@ export function ComparePage({ projectId, runIds }: { projectId: string; runIds: 
 
   const runs = runIds.map((id) => allRuns.data?.find((r) => r.id === id))
   const names = useMemo(() => orderMetricNames([...new Set((metrics ?? []).flatMap(Object.keys))]), [metrics])
+  let picked: string | undefined
+  try {
+    picked = urlMetric && decodeURIComponent(urlMetric)
+  } catch {
+    // A malformed escape in a hand-edited link: show the first metric.
+  }
   const metric = picked && names.includes(picked) ? picked : names[0]
   const raw = useMemo(() => (metrics ?? []).map((m) => (metric && m[metric]) || []), [metrics, metric])
   // Per-step values are mostly batch noise, so the curves are drawn smoothed; the table reads the raw values.
@@ -106,7 +77,7 @@ export function ComparePage({ projectId, runIds }: { projectId: string; runIds: 
             {metric && <span className="ml-2 text-sm font-normal text-muted">smoothed</span>}
           </h2>
           {names.length > 1 && (
-            <select className={`${input} pr-8 sm:max-w-56`} value={metric} onChange={(e) => setPicked(e.target.value)} aria-label="Metric">
+            <select className={`${input} pr-8 sm:max-w-56`} value={metric} onChange={(e) => (location.hash = `#/compare/${projectId}/${key}/${encodeURIComponent(e.target.value)}`)} aria-label="Metric">
               {names.map((n) => (
                 <option key={n}>{n}</option>
               ))}
@@ -140,7 +111,7 @@ export function ComparePage({ projectId, runIds }: { projectId: string; runIds: 
             {runIds.map((id, i) => {
               const r = runs[i]
               const ys = raw[i]?.map((p) => p[1]) ?? []
-              const best = ys.length ? (metric && lowerIsBetter(metric) ? Math.min(...ys) : Math.max(...ys)) : undefined
+              const best = ys.length ? extent(ys)[metric && lowerIsBetter(metric) ? 0 : 1] : undefined
               return (
                 <tr key={id}>
                   <td className={td}>

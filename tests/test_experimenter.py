@@ -99,3 +99,25 @@ def test_suggest_mode_probe_card_dismissed_marks_probe_failed(client, owner, mon
         assert client.post(f"/api/runs/{run_id}/suggestions/{s['id']}/apply").status_code == 409  # already resolved
     finally:
         cm.__exit__(None, None, None)
+
+
+def test_control_winning_on_a_paused_run_resumes_it(client, owner, monkeypatch):
+    """Found on a real CIFAR run: the current settings won, and the paused run then waited forever."""
+    cm, run_ws, run_id = _start(client, owner, monkeypatch, autonomy="auto")
+    try:
+        run_ws.send_json({"type": "event", "step": 10, "kind": "guardrail", "message": "Loss spiked"})  # pauses
+        _result(run_ws, run_ws.receive_json(), winner=0)
+        assert run_ws.receive_json() == {"type": "resume", "author_agent": "experimenter"}
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def test_all_diverged_on_a_paused_run_leaves_resume_to_a_person(client, owner, monkeypatch):
+    cm, run_ws, run_id = _start(client, owner, monkeypatch, autonomy="auto")
+    try:
+        run_ws.send_json({"type": "event", "step": 10, "kind": "guardrail", "message": "Loss spiked"})
+        _result(run_ws, run_ws.receive_json(), winner=None)
+        s = wait_for(lambda: [x for x in client.get(f"/api/runs/{run_id}/suggestions").json() if x["action"] == "resume"])
+        assert s[0]["agent"] == "experimenter" and s[0]["status"] == "pending"
+    finally:
+        cm.__exit__(None, None, None)

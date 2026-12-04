@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { api } from '../api'
 import { CrewGlyph, Log, LogRow, Who, type MarkKind } from '../crew'
 import { attemptAt, fmtStep, useAttempts, type Attempt } from '../attempts'
-import { branchLabel, cap, fmtTime, fmtValue, restartLabel } from '../format'
+import { branchLabel, cap, fmtTime, fmtValue, isNumeric, restartLabel } from '../format'
 import type { LiveCurves } from '../metrics'
 import { CREW, type Autonomy, type CrewName, type JournalEntry, type Policy, type Probe, type RunDetail, type Suggestion } from '../types'
 import { btn, btnPrimary, btnQuiet, ErrorText, input, panel, sectionTitle, Segmented } from '../ui'
@@ -228,7 +228,7 @@ const bound = (s: string) => (s.trim() === '' ? null : Number(s))
 /** Edit the policy's limits: per-parameter bounds, whether lr may go up, the action rate and the probe budget. */
 function LimitsForm({ run }: { run: RunDetail }) {
   const { policy } = run
-  const numeric = run.params.filter((p) => p.schema.type === 'number' || p.schema.type === 'integer')
+  const numeric = run.params.filter((p) => isNumeric(p.schema))
   const [bounds, setBounds] = useState(() =>
     Object.fromEntries(numeric.map((p) => [p.name, (policy.bounds[p.name] ?? [null, null]).map((b) => (b == null ? '' : String(b)))])),
   )

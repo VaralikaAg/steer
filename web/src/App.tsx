@@ -19,8 +19,9 @@ function useHash() {
 }
 
 export default function App() {
-  // Routes: #/login, #/signup, #/projects, #/projects/:id, #/runs/:id, #/compare/:projectId/:runId,runId, #/share/:token (no login)
-  const [page, id, extra] = useHash().replace(/^#\/?/, '').split('/')
+  // Routes: #/login, #/signup, #/projects, #/projects/:id, #/runs/:id[/:tab[/:probeId]], #/compare/:projectId/:runId,runId[/:metric],
+  // #/share/:token[/:tab[/:probeId]] (no login)
+  const [page, id, extra, sub] = useHash().replace(/^#\/?/, '').split('/')
   const [user, setUser] = useState<User>()
   const [error, setError] = useState<string>()
   const needsUser = !user && page !== 'login' && page !== 'signup' && page !== 'share'
@@ -60,7 +61,7 @@ export default function App() {
           </div>
         </header>
         <main className="mx-auto max-w-[1200px] px-4 py-8 sm:px-6">
-          <RunPage key={id} id={id} share={id} tab={extra} />
+          <RunPage key={id} id={id} share={id} tab={extra} probe={sub} />
         </main>
       </div>
     )
@@ -99,11 +100,16 @@ export default function App() {
       <main className="mx-auto max-w-[1200px] px-4 py-8 sm:px-6">
         <ErrorText>{error}</ErrorText>
         {page === 'compare' && id && extra ? (
-          <ComparePage key={`${id}/${extra}`} projectId={id} runIds={extra.split(',').map(Number).filter(Number.isInteger)} />
+          <ComparePage
+            key={`${id}/${extra}`}
+            projectId={id}
+            runIds={extra.split(',').map(Number).filter(Number.isInteger)}
+            metric={sub}
+          />
         ) : page === 'runs' && id ? (
-          <RunPage key={id} id={id} user={user} tab={extra} />
+          <RunPage key={id} id={id} user={user} tab={extra} probe={sub} />
         ) : page === 'projects' && id ? (
-          <ProjectPage key={id} id={id} />
+          <ProjectPage key={id} id={id} user={user} />
         ) : (
           <ProjectsPage />
         )}

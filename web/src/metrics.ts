@@ -52,6 +52,25 @@ export function clippedRange(ys: number[]): [number, number] | undefined {
   return [lo - pad, hi + pad]
 }
 
+/** [min, max] of the finite values; a loop because Math.min(...ys) overflows the stack past ~150k points. */
+export function extent(ys: number[]): [number, number] {
+  let lo = Infinity
+  let hi = -Infinity
+  for (const y of ys) {
+    if (y < lo) lo = y
+    if (y > hi) hi = y
+  }
+  return [lo, hi]
+}
+
+/** Every k-th point plus the last, at most ~`max` points: a chart can't draw more than its pixels, so this keeps live redraws cheap. */
+export function sample([xs, ys]: [number[], number[]], max = 4000): [number[], number[]] {
+  const k = Math.ceil(xs.length / max)
+  if (k <= 1) return [xs, ys]
+  const keep = (_: number, i: number) => i % k === 0 || i === xs.length - 1
+  return [xs.filter(keep), ys.filter(keep)]
+}
+
 /** [[step within the branch, loss], ...] */
 export type Curve = [number, number][]
 /** Loss points streamed while a probe runs, by probe id then branch index. */

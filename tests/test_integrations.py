@@ -308,6 +308,6 @@ def test_integrations_are_reachable_from_steer_without_importing_the_libraries()
             "assert steer.attach_wandb is integrations.attach_wandb; "
             "assert steer.SteerCallback is integrations.SteerCallback; "
             "assert steer.SteerTrainerCallback is integrations.SteerTrainerCallback; "
-            "assert {'attach_wandb', 'SteerCallback', 'SteerTrainerCallback'} <= set(steer.__all__)")
+            "assert 'attach_wandb' in steer.__all__ and not {'SteerCallback', 'SteerTrainerCallback'} & set(steer.__all__)")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-800:]

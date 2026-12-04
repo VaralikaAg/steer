@@ -42,7 +42,10 @@ def verify_password(user: User | None, password: str) -> bool:
 
 # shortcut: in-memory per-process limiter; move to the DB/Redis if the server ever runs >1 instance.
 _attempts: dict[str, deque] = {}
-LOGIN_LIMIT, LOGIN_WINDOW = 5, 60.0
+_email_attempts: dict[str, deque] = {}  # per target email, whatever IP the guesses come from
+LOGIN_LIMIT, LOGIN_WINDOW, EMAIL_LIMIT, SIGNUP_LIMIT = 5, 60.0, 20, 10
+# Set behind a proxy that appends the connecting IP to X-Forwarded-For (Render). Elsewhere the header is the client's.
+BEHIND_PROXY = os.getenv("STEER_BEHIND_PROXY") == "1"
 
 
 _limit_lock = threading.Lock()  # login is a sync route, so threadpool threads share these stores
@@ -63,15 +66,27 @@ def rate_limit(store: dict, key, limit: int, window: float, error: str) -> None:
         q.append(t)
 
 
+def client_ip(request: Request) -> str:
+    """The rightmost X-Forwarded-For hop is the one our proxy added; the hops left of it are whatever the client sent."""
+    xff = request.headers.get("x-forwarded-for") if BEHIND_PROXY else None
+    return xff.rsplit(",", 1)[-1].strip() if xff else (request.client.host if request.client else "?")
+
+
 def check_rate_limit(ip: str, email: str) -> None:
-    rate_limit(_attempts, f"{ip}|{email}", LOGIN_LIMIT, LOGIN_WINDOW, "Too many login attempts, try again in a minute")
+    error = "Too many login attempts, try again in a minute"
+    rate_limit(_attempts, f"{ip}|{email}", LOGIN_LIMIT, LOGIN_WINDOW, error)
+    rate_limit(_email_attempts, email, EMAIL_LIMIT, LOGIN_WINDOW, error)
 
 
-def create_session(db: Session, user: User, user_agent: str) -> str:
+def check_signup_limit(ip: str) -> None:
+    """Each signup hashes a password (argon2, deliberately slow): don't let one client keep the CPU busy."""
+    rate_limit(_attempts, f"signup|{ip}", SIGNUP_LIMIT, LOGIN_WINDOW, "Too many signups, try again in a minute")
+
+
+def create_session(db: Session, user: User) -> str:
     token = secrets.token_urlsafe(32)
     db.execute(delete(UserSession).where(UserSession.expires_at < now()))  # nothing else ever removes them
-    db.add(UserSession(user_id=user.id, token_hash=sha256(token), user_agent=user_agent[:255],
-                       expires_at=now() + timedelta(days=SESSION_DAYS)))
+    db.add(UserSession(user_id=user.id, token_hash=sha256(token), expires_at=now() + timedelta(days=SESSION_DAYS)))
     db.commit()
     return token
 

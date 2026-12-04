@@ -138,7 +138,7 @@ Server (`.env` in the directory you start it from):
 | `STEER_AGENTS` | | Comma-separated plugin `.py` paths or module names, loaded next to the built-in agents. |
 | `STEER_GPU_USD_PER_HOUR` | `0.35` | Price used by the impact counter (default: a T4 on demand). |
 | `STEER_RECONNECT_GRACE` | `30` | Seconds the agents keep a run's state after its socket drops, waiting for a reconnect. |
-| `NTFY_TOPIC` | | Turns on phone alerts. |
+| `NTFY_TOPIC` | | Turns on phone alerts. Use a long random secret: anyone who knows the topic can read alerts and tap Approve. |
 | `NTFY_SERVER` | `https://ntfy.sh` | ntfy server. |
 | `STEER_PUBLIC_URL` | | Public dashboard URL, used for the alert's link and buttons. |
 | `SECRET_KEY` | | Signs the phone Approve/Veto links (`python -c "import secrets; print(secrets.token_urlsafe(32))"`). |
