@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -239,3 +240,96 @@ def test_failed_probe_puts_the_params_back_and_tells_the_server(monkeypatch):
     assert run.params["lr"].value == 0.1 and opt.param_groups[0]["lr"] == pytest.approx(0.1)
     assert sent(run, "hello")[-1]["params"]["lr"]["value"] == 0.1
     run.finish("finished")
+
+
+# ---------- small item: DDP broadcasts pickled commands only when there are some ----------
+
+def ddp_sync_worker(rank, init_file, out_path):
+    import json
+    import threading
+    import time
+
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    real, calls = dist.broadcast_object_list, []
+    dist.broadcast_object_list = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    steer.init(api_key="sk_x", server="http://127.0.0.1:9", run_name="ddp-sync", checkpoint_dir=str(out_path) + "ck")
+    x = steer.param("x", 1.0)
+    run, held = steer._run, {}
+
+    def resume_later():
+        time.sleep(0.6)
+        run.conn.commands.put({"type": "resume"})
+
+    for i in range(30):
+        if rank == 0 and i == 10:  # a dashboard command and a pause: the pickled path
+            run.conn.commands.put({"type": "set_param", "name": "x", "value": 5.0})
+            run.conn.commands.put({"type": "pause"})
+            threading.Thread(target=resume_later).start()
+        if rank == 0 and i == 20:  # a guardrail-style pause on rank 0 only: no command, just the flag
+            run.paused = True
+            threading.Thread(target=resume_later).start()
+        t = time.monotonic()
+        steer.step(i, loss=1.0)
+        held[i] = time.monotonic() - t
+        if i == 9:
+            quiet = len(calls)
+    out = {"quiet": quiet, "calls": len(calls), "x": x.value, "held10": held[10], "held20": held[20]}
+    steer.finish()
+    dist.destroy_process_group()
+    Path(f"{out_path}{rank}.json").write_text(json.dumps(out))
+
+
+def test_ddp_quiet_steps_skip_the_object_broadcast_but_commands_and_pauses_reach_every_rank(tmp_path):
+    import json
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    args = (str(tmp_path / "init"), str(tmp_path / "out"))
+    procs = [ctx.Process(target=ddp_sync_worker, args=(r, *args)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(60)
+            assert p.exitcode == 0  # None: the ranks fell out of step and hung
+    finally:
+        for p in procs:
+            p.kill()
+    for r in (0, 1):
+        out = json.loads((tmp_path / f"out{r}.json").read_text())
+        assert out["quiet"] == 0  # 10 steps with nothing pending: no pickled broadcast at all
+        assert out["x"] == 5.0  # the command reached rank 1 too
+        assert out["held10"] > 0.4 and out["held20"] > 0.4  # both pauses held every rank
+        assert out["calls"] == 3  # set_param+pause, then each resume
+
+
+# ---------- small item: Lightning sends per-step values that genuinely repeat ----------
+
+def test_lightning_sends_a_repeated_step_value_every_step(monkeypatch):
+    pytest.importorskip("lightning")
+    import lightning.pytorch as pl
+    from test_integrations import lightning_fit
+
+    calls = []
+    monkeypatch.setattr(steer, "step", lambda step, **m: calls.append((step, m)))
+    monkeypatch.setattr(integrations, "_bind", lambda *a: False)
+
+    class Tiny(pl.LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(4, 1)
+
+        def training_step(self, batch, _):
+            self.log("train_acc", 1.0)  # the same value every step
+            self.log("lr", 0.25)  # a constant lr
+            self.log("epoch_acc", 0.5, on_step=False, on_epoch=True)  # an epoch-level value, kept afterwards
+            return self.lin(batch[0]).pow(2).mean()
+
+        def configure_optimizers(self):
+            return torch.optim.SGD(self.parameters(), lr=0.1)
+
+    lightning_fit(Tiny(), [integrations.SteerCallback()], 12)  # 8 batches an epoch
+    assert [s for s, m in calls if m.get("train_acc") == 1.0 and m.get("lr") == 0.25] == list(range(1, 13))
+    assert [s for s, m in calls if "epoch_acc" in m] == [9]  # once, on the first step after the epoch ends

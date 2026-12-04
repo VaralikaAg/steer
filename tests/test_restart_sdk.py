@@ -258,6 +258,11 @@ def test_ddp_runs_are_never_restartable(setup):
         def broadcast_object_list(self, box, src):
             pass
 
+        broadcast = broadcast_object_list
+
+        def get_backend(self):
+            return "gloo"
+
     run._dist = FakeDist()
     log = train(run, model, opt, sched, at=lambda n, i: (n, i) == (1, 2) and run.conn.commands.put(restart()))
     assert len(log) == 8 and run.attempt == 1

@@ -272,7 +272,7 @@ class _Run:
 
     def _sync_commands(self, block: bool) -> list[dict]:
         """The pending commands. Under DDP, rank 0's commands and pause state, broadcast to every rank: each pass
-        through step()'s loop makes exactly one broadcast on every rank, and the loop exits on the same pass
+        through step()'s loop makes the same broadcasts on every rank, and the loop exits on the same pass
         everywhere because `paused` is shared, so the ranks can't fall out of step."""
         cmds = []
         if self.rank == 0:
@@ -285,9 +285,18 @@ class _Run:
                 pass
         if self._dist is None:
             return cmds
-        box = [cmds, self.paused]
-        self._dist.broadcast_object_list(box, src=0)
-        cmds, self.paused = box  # rank 0's pause state: a guardrail trip there holds every rank
+        # Two ints first, so the common step (nothing pending) skips pickling; every rank sees the same count, so
+        # every rank makes the same calls. NCCL only broadcasts GPU tensors.
+        torch = sys.modules["torch"]
+        dev = f"cuda:{torch.cuda.current_device()}" if self._dist.get_backend() == "nccl" else "cpu"
+        head = torch.tensor([len(cmds), self.paused], dtype=torch.int64, device=dev)
+        self._dist.broadcast(head, src=0)
+        n, paused = head.tolist()
+        self.paused = bool(paused)  # rank 0's pause state: a guardrail trip there holds every rank
+        if n:
+            box = [cmds]
+            self._dist.broadcast_object_list(box, src=0)
+            cmds = box[0]
         return cmds
 
     def _handle(self, cmd: dict) -> None:

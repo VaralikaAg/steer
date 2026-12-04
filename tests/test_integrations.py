@@ -213,7 +213,7 @@ def test_lightning_sends_a_stale_metric_once(steps):
     lightning_fit(lightning_module(0.1), [integrations.SteerCallback(api_key="sk_x", server=OFFLINE)], 24,
                   validate=True)  # 3 epochs of 8 batches, a validation after each
     assert len([s for s, m in steps if "train_loss" in m]) == 24
-    assert [s for s, m in steps if "val_loss" in m] == [9]  # first train step after the first validation
+    assert [s for s, m in steps if "val_loss" in m] == [9, 17]  # first train step after each validation
 
 
 def test_lightning_rerun_override_applies_once(monkeypatch):

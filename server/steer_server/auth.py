@@ -78,6 +78,18 @@ def check_rate_limit(ip: str, email: str) -> None:
     rate_limit(_email_attempts, email, EMAIL_LIMIT, LOGIN_WINDOW, error)
 
 
+def refund_login(ip: str, email: str) -> None:
+    """A successful login gives back the slot check_rate_limit took, so only failures count. Taking the slot up front
+    (not recording after a wrong password) keeps a burst of parallel guesses from all passing the check at once."""
+    with _limit_lock:
+        for store, key in ((_attempts, f"{ip}|{email}"), (_email_attempts, email)):
+            q = store.get(key)
+            if q:
+                q.pop()
+            if q is not None and not q:
+                del store[key]  # rate_limit's pruning assumes every stored deque is non-empty
+
+
 def check_signup_limit(ip: str) -> None:
     """Each signup hashes a password (argon2, deliberately slow): don't let one client keep the CPU busy."""
     rate_limit(_attempts, f"signup|{ip}", SIGNUP_LIMIT, LOGIN_WINDOW, "Too many signups, try again in a minute")

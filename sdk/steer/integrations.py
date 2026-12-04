@@ -130,10 +130,14 @@ def _lightning_callback():
             self._started = _bind(pl_module, trainer.optimizers[0], sched, self.init_kwargs)
 
         def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
-            # callback_metrics keeps old values (e.g. last epoch's val_loss); only send what changed.
-            fresh = {k: v for k, v in _numeric(trainer.callback_metrics) if self._last.get(k) != v}
-            self._last.update(fresh)
-            steer.step(trainer.global_step, **fresh)
+            # callback_metrics keeps old entries (e.g. last epoch's val_loss) as the same tensor object, while each
+            # step's self.log makes a new one: send by identity, so a value that genuinely repeats is still sent.
+            # shortcut: relies on how Lightning builds callback_metrics (undocumented), re-check on a Lightning upgrade;
+            # test_lightning_sends_a_repeated_step_value_every_step catches a change.
+            metrics = trainer.callback_metrics
+            fresh = {k: v for k, v in metrics.items() if self._last.get(k) is not v}
+            self._last = dict(metrics)
+            steer.step(trainer.global_step, **dict(_numeric(fresh)))
 
         def on_fit_end(self, trainer, pl_module):
             if self._started:

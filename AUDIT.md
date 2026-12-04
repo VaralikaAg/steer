@@ -188,15 +188,15 @@ These are real, but less important. One line each so they aren't lost.
 
 | # | Status |
 |---|--------|
-| 1 | Fixed. Rate-limit IP = rightmost `X-Forwarded-For` hop when `STEER_BEHIND_PROXY=1` (set in `render.yaml`), plus 20/min per email. Trade-off: the per-email limit counts every attempt, so someone can lock an email out for a minute at a time. |
+| 1 | Fixed. Rate-limit IP = rightmost `X-Forwarded-For` hop when `STEER_BEHIND_PROXY=1` (set in `render.yaml`), plus 20/min per email. Only failed attempts count (a successful login gives its slot back). Trade-off: 20 bad guesses still lock an email out for a minute. |
 | 2, 3, 4 | Fixed (`step` is positional-only; steps cast with `int()`; a message that can't be serialised is dropped; a failed checkpoint still pauses the run; the checkpoint folder is created). |
 | 5, 6 | Fixed. Points are cleaned before agents see them; `author_user_id` is kept only for project members; `IntegrityError` is caught. Also, the agent loop now survives a bad message. |
 | 7 | Fixed (`extent()` loop instead of spread). |
 | 8 | **Documented, behaviour kept.** Approving from the phone is a tested feature. The README, `.env.example` and `render.yaml` now say the ntfy topic must be a long random secret. |
 | 9 | Fixed. Database work in async socket and route code runs in `asyncio.to_thread`. |
-| 10, 11 | Fixed. The server thins full fetches to about 4k points per metric (keeps first, last, min and max); charts sample to 4k points. |
+| 10, 11 | Fixed. The server thins full fetches to about 4k points per metric (keeps first, last, min and max); charts sample to 4k points, keeping each bucket's min and max so a one-step spike stays visible. |
 | 12–20 | Fixed. |
-| Smaller items | Fixed, except the DDP broadcast speed-up and the Lightning repeated-values item (skipped). `Project.owner_id` is still written, because the column is NOT NULL. |
+| Smaller items | Fixed. DDP sends a 2-int header and pickles only when commands are pending (real 2-process gloo test). Lightning sends values that genuinely repeat (`shortcut:` comment: relies on undocumented `callback_metrics` behaviour). `Project.owner_id` is still written, because the column is NOT NULL. |
 | Lean | `useUplot` hook and shared `ParamField` in place (web: −71 lines net in the files touched); `UserSession.user_agent` is no longer written. |
 
 Regression tests: `tests/test_audit_server.py`, `tests/test_audit_sdk.py`, `tests/test_audit_agents.py`. Each one was shown to fail with its fix undone.

@@ -52,6 +52,36 @@ def test_login_limit_per_email_across_ips(client, monkeypatch):
     assert codes == [401] * auth.EMAIL_LIMIT + [429]
 
 
+def _login_pw(c, email, password, ip):
+    return c.post("/api/auth/login", json={"email": email, "password": password},
+                  headers={"X-Forwarded-For": ip}).status_code
+
+
+def test_successful_logins_do_not_use_up_the_login_limit(client, monkeypatch):
+    monkeypatch.setattr(auth, "BEHIND_PROXY", True)
+    email = signup(client)
+    c = TestClient(ProxyHeadersMiddleware(app, trusted_hosts="*"))
+    codes = [_login_pw(c, email, "password123", "203.0.113.9") for _ in range(auth.EMAIL_LIMIT + 5)]
+    assert codes == [200] * (auth.EMAIL_LIMIT + 5)
+    assert auth._email_attempts == {} and not any(email in k for k in auth._attempts)  # no empty deques left behind
+    # Failures still count in full after the successes.
+    assert [_login_pw(c, email, "wrong-password", "203.0.113.9") for _ in range(6)] == [401] * 5 + [429]
+
+
+def test_failed_logins_lock_the_email_even_with_the_right_password_from_any_ip(client, monkeypatch):
+    monkeypatch.setattr(auth, "BEHIND_PROXY", True)
+    email = signup(client)
+    c = TestClient(ProxyHeadersMiddleware(app, trusted_hosts="*"))
+    assert [_login_pw(c, email, "wrong-password", f"203.0.113.{i}") for i in range(auth.EMAIL_LIMIT)] == \
+        [401] * auth.EMAIL_LIMIT
+    assert _login_pw(c, email, "password123", "198.51.100.7") == 429
+
+
+def test_unknown_email_failures_count_like_known_ones(client):
+    email = f"nobody-{time.time_ns()}@example.com"
+    assert [_login_pw(client, email, "x", "1.1.1.1") for _ in range(6)] == [401] * 5 + [429]
+
+
 def test_forwarded_for_is_ignored_without_a_proxy(client, monkeypatch):
     """Self-hosted with no proxy, the header is the client's own: the socket's address is what counts."""
     monkeypatch.setattr(auth, "BEHIND_PROXY", False)

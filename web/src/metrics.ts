@@ -63,12 +63,29 @@ export function extent(ys: number[]): [number, number] {
   return [lo, hi]
 }
 
-/** Every k-th point plus the last, at most ~`max` points: a chart can't draw more than its pixels, so this keeps live redraws cheap. */
+/**
+ * At most `max` points: the first, the last, and each bucket's min and max in step order. A chart can't draw more
+ * than its pixels, so this keeps live redraws cheap, and unlike every-k-th sampling a one-step loss spike survives.
+ */
 export function sample([xs, ys]: [number[], number[]], max = 4000): [number[], number[]] {
-  const k = Math.ceil(xs.length / max)
-  if (k <= 1) return [xs, ys]
-  const keep = (_: number, i: number) => i % k === 0 || i === xs.length - 1
-  return [xs.filter(keep), ys.filter(keep)]
+  if (xs.length <= max) return [xs, ys]
+  const k = Math.ceil(xs.length / Math.floor((max - 2) / 2))
+  const keep = [0]
+  const push = (i: number) => {
+    if (i > keep.at(-1)!) keep.push(i)
+  }
+  for (let start = 0; start < xs.length; start += k) {
+    let lo = start
+    let hi = start
+    for (let i = start + 1; i < Math.min(start + k, xs.length); i++) {
+      if (ys[i] < ys[lo]) lo = i
+      if (ys[i] > ys[hi]) hi = i
+    }
+    push(Math.min(lo, hi))
+    push(Math.max(lo, hi))
+  }
+  push(xs.length - 1)
+  return [keep.map((i) => xs[i]), keep.map((i) => ys[i])]
 }
 
 /** [[step within the branch, loss], ...] */

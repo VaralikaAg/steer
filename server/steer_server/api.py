@@ -87,10 +87,12 @@ def signup(body: SignupIn, request: Request, response: Response, db: Session = D
 @router.post("/auth/login")
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     email = body.email.lower()
-    auth.check_rate_limit(auth.client_ip(request), email)
+    ip = auth.client_ip(request)
+    auth.check_rate_limit(ip, email)
     user = db.scalar(select(User).where(User.email == email))
     if not auth.verify_password(user, body.password):
         raise HTTPException(401, "Invalid email or password")
+    auth.refund_login(ip, email)
     _start_session(db, user, response)
     return _user_out(user)
 
