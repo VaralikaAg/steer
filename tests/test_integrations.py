@@ -213,7 +213,7 @@ def test_lightning_sends_a_stale_metric_once(steps):
     lightning_fit(lightning_module(0.1), [integrations.SteerCallback(api_key="sk_x", server=OFFLINE)], 24,
                   validate=True)  # 3 epochs of 8 batches, a validation after each
     assert len([s for s, m in steps if "train_loss" in m]) == 24
-    assert [s for s, m in steps if "val_loss" in m] == [9]  # first train step after the first validation
+    assert [s for s, m in steps if "val_loss" in m] == [9, 17]  # first train step after each validation
 
 
 def test_lightning_rerun_override_applies_once(monkeypatch):
@@ -308,6 +308,6 @@ def test_integrations_are_reachable_from_steer_without_importing_the_libraries()
             "assert steer.attach_wandb is integrations.attach_wandb; "
             "assert steer.SteerCallback is integrations.SteerCallback; "
             "assert steer.SteerTrainerCallback is integrations.SteerTrainerCallback; "
-            "assert {'attach_wandb', 'SteerCallback', 'SteerTrainerCallback'} <= set(steer.__all__)")
+            "assert 'attach_wandb' in steer.__all__ and not {'SteerCallback', 'SteerTrainerCallback'} & set(steer.__all__)")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-800:]

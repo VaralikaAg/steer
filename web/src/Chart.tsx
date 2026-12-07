@@ -3,8 +3,8 @@ import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { attemptAt, type Attempt } from './attempts'
 import { fmtValue } from './format'
-import { align, clippedRange, smooth, type Curve } from './metrics'
-import { css, seriesColor, themedAxis, useTheme } from './theme'
+import { align, clippedRange, sample, smooth, type Curve } from './metrics'
+import { css, seriesColor, useTheme, useUplot } from './theme'
 
 export interface Marker {
   step: number
@@ -116,83 +116,57 @@ export function Chart({
   /** Cut off an early spike so the rest of the curve is readable (see clippedRange). */
   clip?: boolean
 }) {
-  const el = useRef<HTMLDivElement>(null)
-  const plot = useRef<uPlot | null>(null)
   const marks = useRef(markers)
-  const range = useRef<[number, number]>(undefined)
   const { theme } = useTheme()
   const [hover, setHover] = useState<{ step: number; value: number }>()
   // Series count: one per attempt, or 0 for the plain raw + smoothed pair.
   const n = attempts.length ? attempts.length + 1 : 0
   const last = attempts.at(-1)
 
-  useEffect(() => {
-    const node = el.current!
-    const axis = themedAxis()
-    const u = new uPlot(
-      {
-        width: node.clientWidth,
-        height,
-        legend: { show: false },
-        cursor: { y: false, points: { size: 6 } },
-        scales: { x: { time: false }, y: { range: (_u, min, max) => range.current ?? uPlot.rangeNum(min, max, 0.1, true) } },
-        // Horizontal gridlines only: values are read across, steps from the markers and the hover readout.
-        axes: [
-          { ...axis, grid: { show: false } },
-          { ...axis, size: 52 },
+  // Drawn from a sample so each live update costs ~4k points, not the whole run; the readout above uses the full data.
+  const drawn = useMemo(() => sample(data), [data])
+  const curves = useMemo(() => (attempts.length ? splitAttempts(drawn, attempts) : undefined), [drawn, attempts])
+  const plotted = useMemo<uPlot.AlignedData>(() => (curves ? align(curves) : [drawn[0], drawn[1], smooth(drawn[1])]), [drawn, curves])
+  // After a restart, fit to the attempts' drawn (cut) points rather than every point the run ever logged.
+  const range = useMemo(() => (clip ? clippedRange(curves ? curves.flatMap((c) => c.map((p) => p[1])) : drawn[1]) : undefined), [clip, curves, drawn])
+  const { el, plot } = useUplot(
+    () => ({
+      height,
+      series: n
+        ? [
+            {},
+            ...Array.from({ length: n }, (_, i) => ({
+              stroke: css(seriesColor(i)),
+              width: i === n - 1 ? 2.5 : 1.5,
+              // Earlier attempts recede, but less on dark paper where a faded line all but disappears.
+              alpha: i === n - 1 ? 1 : theme === 'dark' ? 0.85 : 0.55,
+              spanGaps: true,
+              points: { show: false },
+            })),
+          ]
+        : [{}, { stroke: css('--faint'), width: 1, alpha: 0.4 }, { stroke: css('--ink'), width: 2 }],
+      plugins: [markersPlugin(marks, labels)],
+      hooks: {
+        setCursor: [
+          (u) => {
+            const i = u.cursor.idx
+            // The readout follows the raw line, or the latest attempt's.
+            const v = i == null ? undefined : (u.data[n || 1][i] as number | null)
+            setHover(i == null || v == null ? undefined : { step: u.data[0][i], value: v })
+          },
         ],
-        series: n
-          ? [
-              {},
-              ...Array.from({ length: n }, (_, i) => ({
-                stroke: css(seriesColor(i)),
-                width: i === n - 1 ? 2.5 : 1.5,
-                // Earlier attempts recede, but less on dark paper where a faded line all but disappears.
-                alpha: i === n - 1 ? 1 : theme === 'dark' ? 0.85 : 0.55,
-                spanGaps: true,
-                points: { show: false },
-              })),
-            ]
-          : [{}, { stroke: css('--faint'), width: 1, alpha: 0.4 }, { stroke: css('--ink'), width: 2 }],
-        plugins: [markersPlugin(marks, labels)],
-        hooks: {
-          setCursor: [
-            (u) => {
-              const i = u.cursor.idx
-              // The readout follows the raw line, or the latest attempt's.
-              const v = i == null ? undefined : (u.data[n || 1][i] as number | null)
-              setHover(i == null || v == null ? undefined : { step: u.data[0][i], value: v })
-            },
-          ],
-        },
       },
-      [[], []],
-      node,
-    )
-    plot.current = u
-    const ro = new ResizeObserver(() => u.setSize({ width: node.clientWidth, height }))
-    ro.observe(node)
-    return () => {
-      ro.disconnect()
-      u.destroy()
-      plot.current = null
-    }
-  }, [height, theme, labels, n])
-
-  const curves = useMemo(() => (attempts.length ? splitAttempts(data, attempts) : undefined), [data, attempts])
-  const plotted = useMemo<uPlot.AlignedData>(() => (curves ? align(curves) : [data[0], data[1], smooth(data[1])]), [data, curves])
-  // theme/height/labels/n are deps so data is re-applied after the plot is recreated.
-  useEffect(() => {
-    // After a restart, fit to the attempts' drawn (cut) points rather than every point the run ever logged.
-    range.current = clip ? clippedRange(curves ? curves.flatMap((c) => c.map((p) => p[1])) : data[1]) : undefined
-    plot.current?.setData(plotted)
-  }, [plotted, data, curves, clip, height, theme, labels, n])
+    }),
+    plotted,
+    range,
+    [height, labels, n],
+  )
 
   useEffect(() => {
     // After a restart the x axis is the latest attempt's steps, so only its markers are placed on it.
     marks.current = last ? markers.filter((m) => m.step >= last.start_step).map((m) => ({ ...m, step: m.step - last.start_step })) : markers
     plot.current?.redraw(false)
-  }, [markers, last, n])
+  }, [markers, last, n, plot])
 
   const [xs, ys] = data
   const latest = xs.length ? { step: last ? attemptAt(xs[xs.length - 1], attempts).step : xs[xs.length - 1], value: ys[ys.length - 1] } : undefined

@@ -7,7 +7,8 @@ services:
     region: singapore  # nearest Render region to Supabase ap-northeast-1 (Tokyo)
     plan: free
     buildCommand: pip install -r server/requirements.txt && cd web && npm ci && npm run build
-    # Trust Render's proxy for X-Forwarded-For, so the login rate limit sees real client IPs, not the proxy's.
+    # Trust Render's proxy for X-Forwarded-Proto. uvicorn then takes the client-chosen leftmost X-Forwarded-For hop as
+    # the client IP, so the rate limits use the rightmost hop instead (STEER_BEHIND_PROXY below).
     startCommand: uvicorn steer_server.main:app --app-dir server --host 0.0.0.0 --port $PORT --forwarded-allow-ips '*'
     healthCheckPath: /api/health
     envVars:
@@ -19,6 +20,8 @@ services:
         sync: false  # Supabase → Connect → Session pooler URI
       - key: STEER_DB_SCHEMA
         value: steer
+      - key: STEER_BEHIND_PROXY
+        value: "1"  # rate limits key on the X-Forwarded-For hop Render's proxy appends, not one a client can fake
       - key: COOKIE_SECURE
         value: "1"
       - key: SECRET_KEY
@@ -38,4 +41,4 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: NTFY_TOPIC
-        sync: false  # optional; empty turns phone alerts off
+        sync: false  # optional; empty turns phone alerts off. Must be a long random secret (anyone who knows it can tap Approve): python -c "import secrets; print('steer-' + secrets.token_urlsafe(24))"

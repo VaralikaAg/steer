@@ -53,7 +53,12 @@ class Experimenter(Agent):
     @on("wake")
     async def probe(self, msg, run):
         fixes = msg.get("fixes") or []
-        if not fixes or self.lock.locked() or self.live:  # one probe at a time
+        if not fixes:
+            return
+        if self.lock.locked() or self.live:  # one probe at a time
+            if msg.get("diagnosis"):  # the Doctor handed its fixes over: don't drop them (a paused run would wait)
+                await self.fallback(run, fixes, "A probe is already running, so I'm going with the Doctor's "
+                                                "first choice.")
             return
         async with self.lock:
             snap = await asyncio.to_thread(run.snapshot)
@@ -91,12 +96,16 @@ class Experimenter(Agent):
                                                    "first choice.", kind="error")
         branches, winner = msg.get("branches") or [], msg.get("winner")
         if winner is None:
-            return await run.say(self.name, "Every variant in the probe diverged, so I left the settings as they "
-                                            "are.", kind="info", data={"probe_id": pid})
+            await run.say(self.name, "Every variant in the probe diverged, so I left the settings as they are.",
+                          kind="info", data={"probe_id": pid})
+            if run.status == "paused":  # nothing is known to be safe: a person decides whether to resume
+                await run.suggest(self.name, "resume", "Every probe variant diverged; resume only if you accept that.")
+            return
         if winner == 0:
-            return await run.say(self.name, f"The current settings ({_settings(branches[0]['params'])}) beat every "
-                                            "fix in the probe, so I'm keeping them.", kind="info",
-                                 data={"probe_id": pid})
+            text = f"The current settings ({_settings(branches[0]['params'])}) beat every fix in the probe"
+            if run.status == "paused":  # a paused run would otherwise wait forever: nothing else resumes it
+                return await run.act(self.name, "resume", f"{text}, so I'm keeping them.")
+            return await run.say(self.name, f"{text}, so I'm keeping them.", kind="info", data={"probe_id": pid})
         won = branches[winner]["params"]
         reason = f"{_settings(won)} won the probe{_compare(branches[winner], branches[0])}"
         for name, value in won.items():

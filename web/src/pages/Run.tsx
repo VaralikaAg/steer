@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { api, useApi } from '../api'
 import { attemptAt, attemptsOf, AttemptsContext, fmtStep, useAttempts } from '../attempts'
 import { Chart, type Marker } from '../Chart'
-import { fmtMinutes, fmtRange, fmtTime, fmtValue, paramError, parseDate } from '../format'
+import { draftValue, fmtMinutes, fmtRange, fmtTime, fmtValue, isNumeric, paramDrafts, paramError, parseDate } from '../format'
 import { lossPoints, mergeMetrics, orderMetricNames, type LiveCurves, type Metrics } from '../metrics'
 import { ProbeRace } from '../ProbeRace'
-import { RestartButton } from '../Restart'
+import { ParamField, RestartButton } from '../Restart'
 import type {
   Change,
   Command,
@@ -27,7 +27,7 @@ import { btn, btnPrimary, btnQuiet, CopyButton, Empty, ErrorText, input, PageHea
 type SendCommand = (cmd: Command) => Promise<void>
 
 /** `share` (a share-link token) shows the run read-only to anyone: no login, no live socket, no controls. */
-export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: User; share?: string; tab?: string }) {
+export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; user?: User; share?: string; tab?: string; probe?: string }) {
   const base = share ? `/api/share/${share}` : `/api/runs/${id}`
   const [run, setRun] = useState<RunDetail>()
   const [metrics, setMetrics] = useState<Metrics>({})
@@ -45,6 +45,13 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
     let timer: number | undefined
     let retries = 0
     let disposed = false
+    let opened = false
+    // Each refetch of the change history is numbered so a slow, older response can't overwrite a newer one.
+    let changesReq = 0
+    const loadChanges = () => {
+      const req = ++changesReq
+      return api<Change[]>(`${base}/changes`).then((c) => req === changesReq && setChanges(c))
+    }
 
     const addMetrics = (incoming: MetricsResponse) => {
       for (const points of Object.values(incoming)) {
@@ -57,7 +64,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
     const refresh = () =>
       Promise.all([
         api<RunDetail>(base).then(setRun),
-        api<Change[]>(`${base}/changes`).then(setChanges),
+        loadChanges(),
         api<JournalEntry[]>(`${base}/journal`).then(setJournal),
         api<Suggestion[]>(`${base}/suggestions`).then(setSuggestions),
         api<Probe[]>(`${base}/probes`).then(setProbes),
@@ -94,7 +101,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
             ...c,
             { id: -(c.length + 1), step: msg.step, param: msg.name, old_value: msg.old, new_value: msg.new, author, created_at: now },
           ])
-          api<Change[]>(`${base}/changes`).then(setChanges, () => undefined) // the live row stays if this fails
+          loadChanges().catch(() => undefined) // the live row stays if this fails
           break
         }
         case 'event':
@@ -110,7 +117,7 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
           setRun((r) => r && { ...r, live: false })
           break
         case 'agent':
-          setJournal((j) => [...j, msg.entry])
+          setJournal((j) => [...j.filter((e) => e.id !== msg.entry.id), msg.entry])
           break
         case 'suggestion':
           setSuggestions((list) => [msg.suggestion, ...list.filter((s) => s.id !== msg.suggestion.id)])
@@ -161,7 +168,8 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
       ws.onopen = () => {
         retries = 0
         setSocketUp(true)
-        refresh() // fill anything missed while the socket was down
+        if (opened) refresh() // fill anything missed while the socket was down; the first open follows the mount's refresh
+        opened = true
       }
       ws.onmessage = (e) => onMessage(JSON.parse(e.data))
       ws.onclose = (e) => {
@@ -302,7 +310,13 @@ export function RunPage({ id, user, share, tab: urlTab }: { id: string; user?: U
                 </>
               )}
             </section>
-            <ProbeRace probes={probes} live={probeCurves} />
+            <ProbeRace
+              probes={probes}
+              live={probeCurves}
+              picked={probe}
+              // The picked experiment is in the URL (#/runs/7/overview/12) so reload and shared links keep it.
+              onPick={(p) => (location.hash = `${tabHash(id, share, 'overview')}/overview/${p}`)}
+            />
           </div>
 
           <aside className="space-y-12">
@@ -449,7 +463,7 @@ function Controls({
 function ParamRow({ param, last, disabled, command }: { param: Param; last?: Change; disabled: boolean; command: SendCommand }) {
   const { name, value, schema } = param
   const attempts = useAttempts()
-  const numeric = schema.type === 'number' || schema.type === 'integer'
+  const numeric = isNumeric(schema)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<string | boolean>(typeof value === 'boolean' ? value : String(value))
   const [state, setState] = useState<{ sent?: boolean; error?: string }>({})
@@ -457,7 +471,7 @@ function ParamRow({ param, last, disabled, command }: { param: Param; last?: Cha
   const submit = (e: FormEvent) => {
     e.preventDefault()
     setState({})
-    command({ type: 'set_param', name, value: numeric ? Number(draft) : draft }).then(
+    command({ type: 'set_param', name, value: draftValue(param, draft) }).then(
       () => setState({ sent: true }),
       (err: Error) => setState({ error: err.message }),
     )
@@ -472,7 +486,14 @@ function ParamRow({ param, last, disabled, command }: { param: Param; last?: Cha
           <p className={`mt-0.5 font-mono text-2xl leading-tight font-medium ${state.sent ? 'text-faint' : ''}`}>{fmtValue(value)}</p>
         </div>
         {!editing && !disabled && (
-          <button className={`${btnQuiet} h-8`} onClick={() => setEditing(true)} aria-label={`Change ${name}`}>
+          <button
+            className={`${btnQuiet} h-8`}
+            onClick={() => {
+              setState({}) // a rejected or no-op change never remounts the row, so "Sent" is cleared here
+              setEditing(true)
+            }}
+            aria-label={`Change ${name}`}
+          >
             Change
           </button>
         )}
@@ -519,7 +540,14 @@ function ParamRow({ param, last, disabled, command }: { param: Param; last?: Cha
           </div>
           <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted">
             <span>{state.sent ? <span className="text-signal">Sent. Waiting for the run to apply it…</span> : range}</span>
-            <button type="button" className="hover:text-ink" onClick={() => setEditing(false)}>
+            <button
+              type="button"
+              className="hover:text-ink"
+              onClick={() => {
+                setState({})
+                setEditing(false)
+              }}
+            >
               Cancel
             </button>
           </div>
@@ -585,7 +613,7 @@ function SharePanel({ runId, owner }: { runId: number; owner: boolean }) {
 function ShareList({ runId }: { runId: number }) {
   const shares = useApi<ShareInfo[]>(`/api/runs/${runId}/shares`)
   const [error, setError] = useState<string>()
-  const active = shares.data?.filter((s) => !s.revoked_at && new Date(s.expires_at) > new Date()) ?? []
+  const active = shares.data?.filter((s) => !s.revoked_at && parseDate(s.expires_at) > new Date()) ?? []
   const revoke = (s: ShareInfo) => {
     if (!confirm('Revoke this link? Anyone using it will lose access.')) return
     api(`/api/runs/${runId}/shares/${s.id}`, 'DELETE').then(shares.reload, (e: Error) => setError(e.message))
@@ -614,20 +642,11 @@ function ShareList({ runId }: { runId: number }) {
 /** A command that starts the script again with edited params, via the SDK's STEER_OVERRIDES env var. Steer can't
  * start the process itself, so the user runs it wherever the GPU is. */
 function RerunPanel({ params }: { params: Param[] }) {
-  const [drafts, setDrafts] = useState<Record<string, string | boolean>>(() =>
-    Object.fromEntries(params.map((p) => [p.name, typeof p.value === 'boolean' ? p.value : String(p.value)])),
-  )
+  const [drafts, setDrafts] = useState(() => paramDrafts(params))
   const [target, setTarget] = useState<RerunTarget>('terminal')
   const invalid = params.some((p) => paramError(p, drafts[p.name]))
   // Every param goes in, not only edited ones: the run may itself have started from overrides or live changes.
-  const json = JSON.stringify(
-    Object.fromEntries(
-      params.map((p) => {
-        const d = drafts[p.name]
-        return [p.name, p.schema.type === 'number' || p.schema.type === 'integer' ? Number(d) : d]
-      }),
-    ),
-  )
+  const json = JSON.stringify(Object.fromEntries(params.map((p) => [p.name, draftValue(p, drafts[p.name])])))
   const sh = `'${json.replaceAll("'", `'\\''`)}'`
   const commands: Record<RerunTarget, string[]> = {
     terminal: [`STEER_OVERRIDES=${sh} python train.py`],
@@ -643,34 +662,9 @@ function RerunPanel({ params }: { params: Param[] }) {
         <span className="font-mono">train.py</span> with your script. Values hard-coded in the script can’t be changed here.
       </p>
       <div className="mt-4 space-y-3">
-        {params.map((p) => {
-          const d = drafts[p.name]
-          const set = (v: string | boolean) => setDrafts((all) => ({ ...all, [p.name]: v }))
-          const error = paramError(p, d)
-          const numeric = p.schema.type === 'number' || p.schema.type === 'integer'
-          return (
-            <label key={p.name} className="block">
-              <span className="font-mono text-sm text-muted">{p.name}</span>
-              {typeof d === 'boolean' ? (
-                <span className="mt-1 flex items-center gap-2 text-sm">
-                  <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={d} onChange={(e) => set(e.target.checked)} />
-                  Enabled
-                </span>
-              ) : (
-                <input
-                  className={`${input} mt-1 font-mono`}
-                  type={numeric ? 'number' : 'text'}
-                  inputMode={numeric ? 'decimal' : undefined}
-                  step={p.schema.type === 'integer' ? 1 : 'any'}
-                  value={d}
-                  onChange={(e) => set(e.target.value)}
-                  aria-invalid={!!error}
-                />
-              )}
-              {error && <span className="mt-1 block text-xs text-bad">{error}</span>}
-            </label>
-          )
-        })}
+        {params.map((p) => (
+          <ParamField key={p.name} param={p} draft={drafts[p.name]} onChange={(v) => setDrafts((all) => ({ ...all, [p.name]: v }))} />
+        ))}
       </div>
       <div className="mt-5">
         <Segmented label="Where you train" value={target} options={RERUN_TARGETS} onChange={setTarget} />

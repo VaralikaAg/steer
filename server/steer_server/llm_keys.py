@@ -69,7 +69,7 @@ def list_llm_keys(project_id: int, user: User = Depends(auth.current_user), db: 
 @router.post("/projects/{project_id}/llm-keys", status_code=201)
 async def add_llm_key(project_id: int, body: LlmKeyIn, user: User = Depends(auth.current_user),
                       db: Session = Depends(get_db)):
-    auth.require_role(db, user, project_id, "owner")
+    await asyncio.to_thread(auth.require_role, db, user, project_id, "owner")
     f = llm.fernet()
     if f is None:
         raise HTTPException(503, "This server can't store AI keys yet: its admin needs to set STEER_SECRET_KEY")
@@ -88,7 +88,7 @@ async def add_llm_key(project_id: int, body: LlmKeyIn, user: User = Depends(auth
                key_encrypted=f.encrypt(key.encode()).decode(), last4=key[-4:] if len(key) >= 12 else "",
                added_by=user.id)
     db.add(k)
-    db.commit()
+    await asyncio.to_thread(db.commit)
     return _out(k)
 
 

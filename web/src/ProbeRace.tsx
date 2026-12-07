@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import uPlot from 'uplot'
+import { useMemo, useState } from 'react'
 import { fmtStep, useAttempts } from './attempts'
 import { branchLabel, fmtValue } from './format'
-import { align, smooth, type Curve, type LiveCurves } from './metrics'
-import { css, themedAxis, useTheme } from './theme'
+import { align, extent, smooth, type Curve, type LiveCurves } from './metrics'
+import { css, useUplot } from './theme'
 import type { Probe, ProbeBranch } from './types'
 import { input, panel, sectionTitle } from './ui'
 
@@ -28,82 +27,47 @@ function yRange(curves: Curve[]): [number, number] | undefined {
   const ys = curves.flatMap((c) => c.map((p) => p[1])).filter(Number.isFinite)
   if (!ys.length) return undefined
   const first = Math.max(...curves.map((c) => c[0]?.[1] ?? -Infinity))
-  const lo = Math.min(...ys)
-  const hi = first > 0 ? Math.min(Math.max(...ys), first * 1.5) : Math.max(...ys)
+  const [lo, max] = extent(ys)
+  const hi = first > 0 ? Math.min(max, first * 1.5) : max
   const pad = (hi - lo || Math.abs(hi) || 1) * 0.08
   return [lo - pad, hi + pad]
 }
 
 function RaceChart({ curves, winner, onHover }: { curves: Curve[]; winner: number | null; onHover: (step?: number) => void }) {
-  const el = useRef<HTMLDivElement>(null)
-  const plot = useRef<uPlot | null>(null)
-  const range = useRef<[number, number]>(undefined)
-  const { theme } = useTheme()
   const n = curves.length
   const data = useMemo(() => align(curves), [curves])
-
-  useEffect(() => {
-    const node = el.current!
-    const axis = themedAxis()
-    const u = new uPlot(
-      {
-        width: node.clientWidth,
-        height: 220,
-        legend: { show: false },
-        cursor: { y: false, points: { size: 6 } },
-        scales: { x: { time: false }, y: { range: (_u, min, max) => range.current ?? [min, max] } },
-        axes: [
-          { ...axis, grid: { show: false } },
-          { ...axis, size: 52 },
-        ],
-        series: [
-          {},
-          // The winner carries the chart; once there is one, the others step back.
-          ...Array.from({ length: n }, (_, i) => ({
-            stroke: css(seriesColor(i)),
-            width: winner == null ? 1.75 : i === winner ? 3 : 1.5,
-            alpha: winner == null || i === winner ? 1 : 0.45,
-            spanGaps: true,
-            points: { show: false },
-          })),
-        ],
-        hooks: {
-          setCursor: [
-            (u) => {
-              const i = u.cursor.idx
-              onHover(i == null ? undefined : u.data[0][i])
-            },
-          ],
-        },
-      },
-      [[]],
-      node,
-    )
-    plot.current = u
-    const ro = new ResizeObserver(() => u.setSize({ width: node.clientWidth, height: 220 }))
-    ro.observe(node)
-    return () => {
-      ro.disconnect()
-      u.destroy()
-      plot.current = null
-    }
-  }, [n, winner, theme, onHover])
-
-  // n/winner/theme are deps so data is re-applied after the plot is recreated.
-  useEffect(() => {
-    range.current = yRange(curves)
-    plot.current?.setData(data)
-  }, [data, curves, n, winner, theme])
-
+  const range = useMemo(() => yRange(curves), [curves])
+  const { el } = useUplot(
+    () => ({
+      height: 220,
+      series: [
+        {},
+        // The winner carries the chart; once there is one, the others step back.
+        ...Array.from({ length: n }, (_, i) => ({
+          stroke: css(seriesColor(i)),
+          width: winner == null ? 1.75 : i === winner ? 3 : 1.5,
+          alpha: winner == null || i === winner ? 1 : 0.45,
+          spanGaps: true,
+          points: { show: false },
+        })),
+      ],
+      hooks: { setCursor: [(u) => onHover(u.cursor.idx == null ? undefined : u.data[0][u.cursor.idx])] },
+    }),
+    data,
+    range,
+    [n, winner, onHover],
+  )
   return <div ref={el} className="mt-4 w-full" />
 }
 
-/** The latest probe (or an earlier one) as a race: one loss line per setting, with a legend that is also the result table. */
-export function ProbeRace({ probes, live }: { probes: Probe[]; live: LiveCurves }) {
-  const [picked, setPicked] = useState<number>()
+/**
+ * The latest probe (or the `picked` one, an id from the URL) as a race: one loss line per setting, with a legend that is
+ * also the result table.
+ */
+export function ProbeRace({ probes, live, picked, onPick }: { probes: Probe[]; live: LiveCurves; picked?: string; onPick: (id: number) => void }) {
   const [hover, setHover] = useState<number>()
   const attempts = useAttempts()
-  const probe = probes.find((p) => p.id === picked) ?? probes[0]
+  const probe = probes.find((p) => String(p.id) === picked) ?? probes[0]
   const branches = probe?.results && 'branches' in probe.results ? probe.results.branches : undefined
   const error = probe?.results && 'error' in probe.results ? probe.results.error : undefined
   const liveCurves = probe && live[probe.id]
@@ -136,7 +100,7 @@ export function ProbeRace({ probes, live }: { probes: Probe[]; live: LiveCurves 
           <select
             className={`${input} pr-8 sm:max-w-64`}
             value={probe.id}
-            onChange={(e) => setPicked(Number(e.target.value))}
+            onChange={(e) => onPick(Number(e.target.value))}
             aria-label="Choose an experiment"
           >
             {probes.map((p, i) => (

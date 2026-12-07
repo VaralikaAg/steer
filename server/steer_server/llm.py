@@ -66,10 +66,7 @@ class Provider:
 
 class OpenAICompatibleProvider(Provider):
     def __init__(self, base_url: str | None, api_key: str, model: str):
-        self.api_key, self.model = api_key, model
-        # no redirects: a public URL must not bounce the request (and the key) to an internal one (SSRF)
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key or "none", timeout=60, max_retries=1,
-                                  http_client=DefaultAsyncHttpxClient(follow_redirects=False))
+        self.base_url, self.api_key, self.model = base_url, api_key, model
 
     async def chat(self, messages, tools=None, tool_choice=None) -> Reply:
         kwargs: dict = {"model": self.model, "messages": messages, "temperature": 0.2}
@@ -77,8 +74,11 @@ class OpenAICompatibleProvider(Provider):
             kwargs["tools"] = tools
             if tool_choice:
                 kwargs["tool_choice"] = {"type": "function", "function": {"name": tool_choice}}
-        try:
-            msg = (await self.client.chat.completions.create(**kwargs)).choices[0].message
+        try:  # a client per call, closed after it: providers are built per chat() and would leak connections
+            # no redirects: a public URL must not bounce the request (and the key) to an internal one (SSRF)
+            async with AsyncOpenAI(base_url=self.base_url, api_key=self.api_key or "none", timeout=60, max_retries=1,
+                                   http_client=DefaultAsyncHttpxClient(follow_redirects=False)) as client:
+                msg = (await client.chat.completions.create(**kwargs)).choices[0].message
         except Exception as e:  # a provider's error may echo the key back; it must never reach logs or the browser
             text = str(e).replace(self.api_key, "***") if self.api_key else str(e)
             raise RuntimeError(text[:500]) from None

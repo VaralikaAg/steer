@@ -44,7 +44,8 @@ async def suggestion_created(run_id: int, suggestion: dict) -> None:
         from .agents.base import describe  # agents.base imports this module
         base = os.getenv("STEER_PUBLIC_URL", "").strip().rstrip("/")
         name = await asyncio.to_thread(_run_name, run_id)
-        # The topic is readable by anyone who guesses it: only the run name and the agent's proposal go out.
+        # The topic is readable, and its signed buttons usable, by anyone who guesses its name: it must be a long
+        # random secret. Only the run name and the agent's proposal go out.
         body = {"topic": topic, "title": f"Steer: {name} needs you", "priority": 4, "tags": ["robot"],
                 "message": f"{describe(suggestion['action'], suggestion['args'], False)}. "
                            f"{suggestion['reason'][:300]}"}
@@ -69,7 +70,10 @@ async def resolve_from_phone(suggestion_id: int, decision: Literal["apply", "dis
     if not os.getenv("SECRET_KEY") or exp < time.time() or \
             not hmac.compare_digest(sig.encode(), sign(suggestion_id, decision, exp).encode()):
         raise HTTPException(403, "Invalid or expired link")
-    s = db.get(Suggestion, suggestion_id)
-    if not s:
-        raise HTTPException(404, "Suggestion not found")
-    return await resolve(db, db.get(Run, s.run_id), s, decision, None, author_agent=f"{s.agent} via phone"[:64])
+    def load() -> tuple[Run, Suggestion]:
+        s = db.get(Suggestion, suggestion_id)
+        if not s:
+            raise HTTPException(404, "Suggestion not found")
+        return db.get(Run, s.run_id), s
+    run, s = await asyncio.to_thread(load)
+    return await resolve(db, run, s, decision, None, author_agent=f"{s.agent} via phone"[:64])

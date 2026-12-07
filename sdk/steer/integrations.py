@@ -130,10 +130,14 @@ def _lightning_callback():
             self._started = _bind(pl_module, trainer.optimizers[0], sched, self.init_kwargs)
 
         def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
-            # callback_metrics keeps old values (e.g. last epoch's val_loss); only send what changed.
-            fresh = {k: v for k, v in _numeric(trainer.callback_metrics) if self._last.get(k) != v}
-            self._last.update(fresh)
-            steer.step(trainer.global_step, **fresh)
+            # callback_metrics keeps old entries (e.g. last epoch's val_loss) as the same tensor object, while each
+            # step's self.log makes a new one: send by identity, so a value that genuinely repeats is still sent.
+            # shortcut: relies on how Lightning builds callback_metrics (undocumented), re-check on a Lightning upgrade;
+            # test_lightning_sends_a_repeated_step_value_every_step catches a change.
+            metrics = trainer.callback_metrics
+            fresh = {k: v for k, v in metrics.items() if self._last.get(k) is not v}
+            self._last = dict(metrics)
+            steer.step(trainer.global_step, **dict(_numeric(fresh)))
 
         def on_fit_end(self, trainer, pl_module):
             if self._started:
@@ -147,10 +151,12 @@ def _hf_callback():
 
     class SteerTrainerCallback(TrainerCallback):
         """Hugging Face Trainer callback: connects the run to Steer, reports each `logs` dict, and gives Steer a
-        safe point after every optimizer step. Keyword arguments go to `steer.init` when the script hasn't called it."""
+        safe point after every optimizer step. Keyword arguments go to `steer.init` when the script hasn't called it.
+        The Trainer calls on_log after on_step_end, so logged values go out with the next step: exactly one
+        steer.step per optimizer step, which is what a probe counts."""
 
         def __init__(self, **init_kwargs):
-            self.init_kwargs, self._started = init_kwargs, False
+            self.init_kwargs, self._started, self._logs = init_kwargs, False, {}
 
         def on_train_begin(self, args, state, control, model=None, optimizer=None, lr_scheduler=None, **kwargs):
             # Unwrap accelerate's wrappers: Steer must scale the real scheduler's base_lrs.
@@ -158,12 +164,15 @@ def _hf_callback():
                                   getattr(lr_scheduler, "scheduler", lr_scheduler), self.init_kwargs)
 
         def on_step_end(self, args, state, control, **kwargs):
-            steer.step(state.global_step)
+            logs, self._logs = self._logs, {}
+            steer.step(state.global_step, **logs)
 
         def on_log(self, args, state, control, logs=None, **kwargs):
-            steer.step(state.global_step, **{k: v for k, v in _numeric(logs or {}) if k not in HF_SUMMARY})
+            self._logs.update((k, v) for k, v in _numeric(logs or {}) if k not in HF_SUMMARY)
 
         def on_train_end(self, args, state, control, **kwargs):
+            if self._logs:  # the last step's log came after its on_step_end
+                self.on_step_end(args, state, control)
             if self._started:
                 steer.finish()
 

@@ -19,7 +19,7 @@ import {
   th,
 } from '../ui'
 
-export function ProjectPage({ id }: { id: string }) {
+export function ProjectPage({ id, user }: { id: string; user: User }) {
   const project = useApi<ProjectInfo>(`/api/projects/${id}`)
   const runs = useApi<Run[]>(`/api/projects/${id}/runs`)
   const name = project.data?.name
@@ -115,7 +115,7 @@ export function ProjectPage({ id }: { id: string }) {
       {project.data?.role === 'owner' && (
         <div className="mt-16 grid grid-cols-1 gap-16 lg:grid-cols-2 lg:gap-12">
           <KeysSection projectId={id} />
-          <MembersSection projectId={id} />
+          <MembersSection projectId={id} me={user} />
         </div>
       )}
       {project.data?.role === 'owner' && <AiProviderSection projectId={id} />}
@@ -471,9 +471,8 @@ const ROLE_HELP: Record<Role, string> = {
   viewer: 'Can watch runs',
 }
 
-function MembersSection({ projectId }: { projectId: string }) {
+function MembersSection({ projectId, me }: { projectId: string; me: User }) {
   const members = useApi<Member[]>(`/api/projects/${projectId}/members`)
-  const me = useApi<User>('/api/auth/me')
   const [email, setEmail] = useState('')
   const [role, setRole] = useState<Role>('controller')
   const [error, setError] = useState<string>()
@@ -491,7 +490,7 @@ function MembersSection({ projectId }: { projectId: string }) {
   }
 
   const remove = (m: Member) => {
-    const self = m.user_id === me.data?.id
+    const self = m.user_id === me.id
     if (!confirm(self ? 'Remove yourself? You will lose access to this project.' : `Remove ${m.email} from this project?`)) return
     setError(undefined)
     api(`/api/projects/${projectId}/members/${m.user_id}`, 'DELETE').then(

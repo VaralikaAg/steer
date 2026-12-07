@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import type uPlot from 'uplot'
+import { useEffect, useRef, useState } from 'react'
+import uPlot from 'uplot'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
 export type Theme = 'light' | 'dark'
@@ -58,6 +58,60 @@ export const themedAxis = (): uPlot.Axis => ({
   ticks: { show: false },
   font: `12px 'Hanken Grotesk', system-ui, sans-serif`,
 })
+
+/**
+ * A uPlot in the returned `el`, built from `options()` when `deps` or the theme change and kept at the container's width.
+ * `data` and the y `range` (undefined fits the data) are re-applied after each rebuild; memoize both so hover re-renders don't reset them.
+ */
+export function useUplot(
+  options: () => Pick<uPlot.Options, 'height' | 'series' | 'hooks' | 'plugins'>,
+  data: uPlot.AlignedData,
+  range: [number, number] | undefined,
+  deps: unknown[],
+) {
+  const el = useRef<HTMLDivElement>(null)
+  const plot = useRef<uPlot | null>(null)
+  const yRange = useRef(range)
+  const { theme } = useTheme()
+  useEffect(() => {
+    const node = el.current!
+    const axis = themedAxis()
+    const { height, ...rest } = options()
+    const u = new uPlot(
+      {
+        width: node.clientWidth,
+        height,
+        legend: { show: false },
+        cursor: { y: false, points: { size: 6 } },
+        scales: { x: { time: false }, y: { range: (_u, min, max) => yRange.current ?? uPlot.rangeNum(min, max, 0.1, true) } },
+        // Horizontal gridlines only: values are read across, steps from the markers and the hover readout.
+        axes: [
+          { ...axis, grid: { show: false } },
+          { ...axis, size: 52 },
+        ],
+        ...rest,
+      },
+      [[]],
+      node,
+    )
+    plot.current = u
+    const ro = new ResizeObserver(() => u.setSize({ width: node.clientWidth, height }))
+    ro.observe(node)
+    return () => {
+      ro.disconnect()
+      u.destroy()
+      plot.current = null
+    }
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the options are rebuilt only when `deps` say so
+  }, [theme, ...deps])
+  // theme/deps are deps so data is re-applied after the plot is recreated.
+  useEffect(() => {
+    yRange.current = range
+    plot.current?.setData(data)
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, range, theme, ...deps])
+  return { el, plot }
+}
 
 // Signal orange (series-2) is reserved for interventions, so compared runs and attempts skip it.
 export const seriesColor = (i: number) => `--series-${[1, 3, 7][i % 3]}`

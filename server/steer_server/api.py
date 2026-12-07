@@ -1,4 +1,5 @@
 """REST API for the dashboard. All routes are cookie-authenticated and role-checked per project."""
+import asyncio
 import math
 import os
 from collections import defaultdict
@@ -7,6 +8,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AfterValidator, BaseModel, EmailStr, Field
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import auth, policy
@@ -58,32 +60,40 @@ def _user_out(u: User) -> dict:
     return {"id": u.id, "email": u.email, "name": u.name}
 
 
-def _start_session(db: Session, user: User, request: Request, response: Response) -> None:
-    token = auth.create_session(db, user, request.headers.get("user-agent", ""))
+def _start_session(db: Session, user: User, response: Response) -> None:
+    token = auth.create_session(db, user)
     response.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True,
                         secure=auth.COOKIE_SECURE, samesite="lax", path="/")
 
 
 @router.post("/auth/signup", status_code=201)
 def signup(body: SignupIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    auth.check_signup_limit(auth.client_ip(request))
     email = body.email.lower()
+    taken = HTTPException(409, "An account with this email already exists")
     if db.scalar(select(User).where(User.email == email)):
-        raise HTTPException(409, "An account with this email already exists")
+        raise taken
     user = User(email=email, password_hash=auth.hash_password(body.password), name=body.name)
     db.add(user)
-    db.commit()
-    _start_session(db, user, request, response)
+    try:
+        db.commit()
+    except IntegrityError:  # the same email signed up in between
+        db.rollback()
+        raise taken from None
+    _start_session(db, user, response)
     return _user_out(user)
 
 
 @router.post("/auth/login")
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     email = body.email.lower()
-    auth.check_rate_limit(request.client.host if request.client else "?", email)
+    ip = auth.client_ip(request)
+    auth.check_rate_limit(ip, email)
     user = db.scalar(select(User).where(User.email == email))
     if not auth.verify_password(user, body.password):
         raise HTTPException(401, "Invalid email or password")
-    _start_session(db, user, request, response)
+    auth.refund_login(ip, email)
+    _start_session(db, user, response)
     return _user_out(user)
 
 
@@ -175,31 +185,36 @@ def add_member(project_id: int, body: MemberIn, user: User = Depends(auth.curren
     target = db.scalar(select(User).where(User.email == body.email.lower()))
     if not target:
         raise HTTPException(404, "No user with that email; they need to sign up first")
-    if body.role != "owner":
-        _keep_an_owner(db, project_id, target.id)
+    db.get(Project, project_id, with_for_update=True)  # Postgres: one membership change per project at a time
     db.merge(ProjectMember(project_id=project_id, user_id=target.id, role=body.role))
+    _keep_an_owner(db, project_id)
     db.commit()
     return {"user_id": target.id, "email": target.email, "role": body.role}
 
 
-def _keep_an_owner(db: Session, project_id: int, user_id: int) -> None:
-    """Refuse to demote or remove the project's last owner: nobody could manage keys or members after."""
-    owners = db.scalar(select(func.count()).where(ProjectMember.project_id == project_id, ProjectMember.role == "owner"))
-    if auth.role_in(db, user_id, project_id) == "owner" and owners == 1:
+def _keep_an_owner(db: Session, project_id: int) -> None:
+    """Call after a demotion or removal, before commit: counting after the change also catches two owners demoting
+    each other at the same moment. Refuses to leave no owner: nobody could manage keys or members after."""
+    db.flush()
+    if not db.scalar(select(func.count()).where(ProjectMember.project_id == project_id, ProjectMember.role == "owner")):
+        db.rollback()
         raise HTTPException(409, "A project needs at least one owner; make someone else owner first")
 
 
 @router.delete("/projects/{project_id}/members/{user_id}", status_code=204)
 async def remove_member(project_id: int, user_id: int, user: User = Depends(auth.current_user),
-                  db: Session = Depends(get_db)):
-    auth.require_role(db, user, project_id, "owner")
-    m = db.get(ProjectMember, (project_id, user_id))
-    if not m:
-        raise HTTPException(404, "Not a member of this project")
-    _keep_an_owner(db, project_id, user_id)
-    db.delete(m)
-    db.commit()
-    kick(project_id, user_id)  # close their open dashboards now
+                        db: Session = Depends(get_db)):
+    def remove() -> None:
+        auth.require_role(db, user, project_id, "owner")
+        m = db.get(ProjectMember, (project_id, user_id))
+        if not m:
+            raise HTTPException(404, "Not a member of this project")
+        db.get(Project, project_id, with_for_update=True)
+        db.delete(m)
+        _keep_an_owner(db, project_id)
+        db.commit()
+    await asyncio.to_thread(remove)
+    kick(project_id, user_id)  # close their open dashboards now (on the event loop: asyncio queues)
 
 
 @router.get("/projects/{project_id}/keys")
@@ -267,15 +282,28 @@ def run_detail(db: Session, run: Run, role: str | None) -> dict:
             "restartable": run.id in restartable and run.id not in restart_pending}
 
 
+MAX_POINTS = 4000  # per metric on a full fetch: a chart can't show more than it has pixels
+
+
+def _thin(points: list) -> list:
+    """Every k-th point, plus the first, last, lowest and highest (Compare reads the best value from these)."""
+    if len(points) <= MAX_POINTS:
+        return points
+    keep = set(range(0, len(points), math.ceil(len(points) / MAX_POINTS))) | {len(points) - 1}
+    keep |= {min(range(len(points)), key=lambda i: points[i][1]), max(range(len(points)), key=lambda i: points[i][1])}
+    return [points[i] for i in sorted(keep)]
+
+
 def metrics_of(db: Session, run: Run, after_step: int) -> dict[str, list]:
-    """Returns {name: [[step, value], ...]}."""
+    """Returns {name: [[step, value], ...]}, thinned on a full fetch (after_step -1); incremental fetches get all.
+    shortcut: thins in Python after loading every row; sample in SQL if long runs make this slow."""
     rows = db.execute(select(Metric.name, Metric.step, Metric.value)
                       .where(Metric.run_id == run.id, Metric.step > after_step)
                       .order_by(Metric.name, Metric.step))
     out: dict[str, list] = {}
     for name, step, value in rows:
         out.setdefault(name, []).append([step, value])
-    return out
+    return {name: _thin(points) for name, points in out.items()} if after_step == -1 else out
 
 
 def changes_of(db: Session, run: Run) -> list[dict]:
@@ -345,9 +373,11 @@ class CommandIn(BaseModel):
 @router.post("/runs/{run_id}/commands", status_code=202)
 async def send_command(run_id: int, body: CommandIn, user: User = Depends(auth.current_user),
                        db: Session = Depends(get_db)):
-    _get_run(db, user, run_id, "controller")
-    if body.type == "set_param" and not db.get(Param, (run_id, body.name or "")):
-        raise HTTPException(422, f"Unknown parameter {body.name!r}")
+    def check() -> None:
+        _get_run(db, user, run_id, "controller")
+        if body.type == "set_param" and not db.get(Param, (run_id, body.name or "")):
+            raise HTTPException(422, f"Unknown parameter {body.name!r}")
+    await asyncio.to_thread(check)
     # the SDK validates the value against its schema
     args = {"name": body.name, "value": body.value} if body.type == "set_param" else {}
     if not await send_to_run(run_id, commands_for(body.type, args, author_user_id=user.id)):
@@ -358,27 +388,30 @@ async def send_command(run_id: int, body: CommandIn, user: User = Depends(auth.c
 @router.post("/runs/{run_id}/changes/{change_id}/undo", status_code=202)
 async def undo_change(run_id: int, change_id: int, user: User = Depends(auth.current_user),
                       db: Session = Depends(get_db)):
-    run = _get_run(db, user, run_id, "controller")
-    c = db.get(Change, change_id)
-    if not c or c.run_id != run_id:
-        raise HTTPException(404, "Change not found")
-    latest = db.scalar(select(func.max(Change.id)).where(Change.run_id == run_id, Change.param == c.param))
-    if latest != c.id:
-        raise HTTPException(409, f"A newer change to {c.param} exists; undo that one first")
+    def check() -> tuple[Run, Change]:
+        run = _get_run(db, user, run_id, "controller")
+        c = db.get(Change, change_id)
+        if not c or c.run_id != run_id:
+            raise HTTPException(404, "Change not found")
+        latest = db.scalar(select(func.max(Change.id)).where(Change.run_id == run_id, Change.param == c.param))
+        if latest != c.id:
+            raise HTTPException(409, f"A newer change to {c.param} exists; undo that one first")
+        return run, c
+    run, c = await asyncio.to_thread(check)
     # the SDK re-validates the old value and reports change_applied as usual
     if not await send_to_run(run_id, commands_for("set_param", {"name": c.param, "value": c.old_value},
                                                   author_user_id=user.id)):
         raise HTTPException(409, "Run is not connected")
-    _audit(db, run, "undo", f"{user.email} undid change #{c.id}: {c.param} {c.new_value} → {c.old_value}",
+    await _audit(db, run, "undo", f"{user.email} undid change #{c.id}: {c.param} {c.new_value} → {c.old_value}",
            {"change_id": c.id})
     return {"queued": True}
 
 
-def _audit(db: Session, run: Run, kind: str, message: str, data: dict) -> None:
+async def _audit(db: Session, run: Run, kind: str, message: str, data: dict) -> None:
     """A journal entry for something a person did, also shown live on the dashboards."""
     j = Journal(run_id=run.id, step=run.current_step, agent="steer", kind=kind, message=message, data=data)
     db.add(j)
-    db.commit()
+    await asyncio.to_thread(db.commit)
     bus.publish(run.id, {"type": "agent", "entry": {
         "id": j.id, "step": j.step, "agent": j.agent, "kind": j.kind, "message": j.message, "data": j.data,
         "created_at": j.created_at.isoformat()}})
@@ -424,25 +457,28 @@ def _schema_error(value: Any, schema: dict) -> str | None:
 @router.post("/runs/{run_id}/restart", status_code=202)
 async def restart_run(run_id: int, body: RestartIn, user: User = Depends(auth.current_user),
                       db: Session = Depends(get_db)):
-    run = _get_run(db, user, run_id, "controller")
-    attempt = _restart_attempt(db, run_id)
-    for name, value in body.params.items():
-        if not (param := db.get(Param, (run_id, name))):
-            raise HTTPException(422, f"Unknown parameter {name!r}")
-        if error := _schema_error(value, param.json_schema or {}):
-            raise HTTPException(422, f"{name}: {error}")  # the SDK would refuse it after the audit said "restarted"
-    if body.source != "fresh" and not any(
-            isinstance(j.data, dict) and body.source in (j.data.get("path"), j.data.get("checkpoint"))
-            for j in db.scalars(select(Journal).where(Journal.run_id == run_id,
-                                                      Journal.kind.in_(("checkpoint", "guardrail"))))):
-        raise HTTPException(422, "Unknown checkpoint: restart from fresh weights or one of this run's checkpoints")
+    def check() -> tuple[Run, int]:
+        run = _get_run(db, user, run_id, "controller")
+        attempt = _restart_attempt(db, run_id)
+        for name, value in body.params.items():
+            if not (param := db.get(Param, (run_id, name))):
+                raise HTTPException(422, f"Unknown parameter {name!r}")
+            if error := _schema_error(value, param.json_schema or {}):
+                raise HTTPException(422, f"{name}: {error}")  # the SDK would refuse it after the audit said "restarted"
+        if body.source != "fresh" and not any(
+                isinstance(j.data, dict) and body.source in (j.data.get("path"), j.data.get("checkpoint"))
+                for j in db.scalars(select(Journal).where(Journal.run_id == run_id,
+                                                          Journal.kind.in_(("checkpoint", "guardrail"))))):
+            raise HTTPException(422, "Unknown checkpoint: restart from fresh weights or one of this run's checkpoints")
+        return run, attempt
+    run, attempt = await asyncio.to_thread(check)
     args = {"attempt": attempt, "source": body.source, "params": body.params, "reset_optimizer": body.reset_optimizer}
     if not await send_to_run(run_id, commands_for("restart", args, author_user_id=user.id)):
         raise HTTPException(409, "Run is not connected")
     restart_pending.add(run_id)
     edits = "".join(f", {k} → {fmt(v)}" for k, v in body.params.items())
     keep = "" if body.reset_optimizer else ", keeping the optimizer state"
-    _audit(db, run, "restart", f"{user.email} restarted the run: attempt {attempt + 1} from "
+    await _audit(db, run, "restart", f"{user.email} restarted the run: attempt {attempt + 1} from "
                                f"{restart_source(body.source)}{edits}{keep}", args)
     return {"queued": True}
 
@@ -464,7 +500,7 @@ def set_policy(run_id: int, body: policy.Policy, user: User = Depends(auth.curre
 
 @router.post("/runs/{run_id}/ask", status_code=202)
 async def ask_doctor(run_id: int, user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    _get_run(db, user, run_id, "controller")
+    await asyncio.to_thread(_get_run, db, user, run_id, "controller")
     if not await runtime.wake(run_id, "doctor", f"{user.email} asked for a check-up.", asked=True):
         raise HTTPException(409, "Run is not connected")
     return {"queued": True}
@@ -483,10 +519,12 @@ class ProbeIn(BaseModel):
 async def request_probe(run_id: int, body: ProbeIn, user: User = Depends(auth.current_user),
                         db: Session = Depends(get_db)):
     """Ask the Experimenter to race these values against the current settings (skipped if a probe is running)."""
-    _get_run(db, user, run_id, "controller")
-    for f in body.fixes:
-        if not db.get(Param, (run_id, f.param)):
-            raise HTTPException(422, f"Unknown parameter {f.param!r}")
+    def check() -> None:
+        _get_run(db, user, run_id, "controller")
+        for f in body.fixes:
+            if not db.get(Param, (run_id, f.param)):
+                raise HTTPException(422, f"Unknown parameter {f.param!r}")
+    await asyncio.to_thread(check)
     fixes = [{"param": f.param, "value": f.value, "rationale": f"{user.email} asked to test it."} for f in body.fixes]
     # agents outlive a dropped socket for a while, but a probe needs the training process
     if run_id not in live_runs or not await runtime.wake(run_id, "experimenter", f"{user.email} asked for a probe.", fixes=fixes):
@@ -502,46 +540,56 @@ def list_suggestions(run_id: int, user: User = Depends(auth.current_user), db: S
 @router.post("/runs/{run_id}/suggestions/{suggestion_id}/{decision}")
 async def resolve_suggestion(run_id: int, suggestion_id: int, decision: Literal["apply", "dismiss"],
                              user: User = Depends(auth.current_user), db: Session = Depends(get_db)):
-    run = _get_run(db, user, run_id, "controller")
-    s = db.get(Suggestion, suggestion_id)
-    if not s or s.run_id != run_id:
-        raise HTTPException(404, "Suggestion not found")
+    def check() -> tuple[Run, Suggestion]:
+        run = _get_run(db, user, run_id, "controller")
+        s = db.get(Suggestion, suggestion_id)
+        if not s or s.run_id != run_id:
+            raise HTTPException(404, "Suggestion not found")
+        return run, s
+    run, s = await asyncio.to_thread(check)
     return await resolve(db, run, s, decision, user.id, author_user_id=user.id)
 
 
 async def resolve(db: Session, run: Run, s: Suggestion, decision: str, resolved_by: int | None, **author) -> dict:
     """Apply or dismiss a pending suggestion (dashboard and phone buttons). `author` attributes the SDK command."""
-    if decision == "apply" and s.action == "restart":  # before claiming: a refused restart stays pending
-        _restart_attempt(db, run.id, s.args.get("attempt", 0))
-    # Claim it atomically first, so a phone tap and a dashboard click can't both apply it.
-    claimed = db.execute(update(Suggestion).where(Suggestion.id == s.id, Suggestion.status == "pending").values(
-        status="applied" if decision == "apply" else "dismissed", resolved_by=resolved_by, resolved_at=now()))
-    db.commit()
-    db.refresh(s)
-    if not claimed.rowcount:
-        raise HTTPException(409, f"Already {s.status}")
+    def claim() -> None:
+        if decision == "apply" and s.action == "restart":  # before claiming: a refused restart stays pending
+            _restart_attempt(db, run.id, s.args.get("attempt", 0))
+        # Claim it atomically first, so a phone tap and a dashboard click can't both apply it.
+        claimed = db.execute(update(Suggestion).where(Suggestion.id == s.id, Suggestion.status == "pending").values(
+            status="applied" if decision == "apply" else "dismissed", resolved_by=resolved_by, resolved_at=now()))
+        db.commit()
+        db.refresh(s)
+        if not claimed.rowcount:
+            raise HTTPException(409, f"Already {s.status}")
+    await asyncio.to_thread(claim)
     resolved = [s]
     if decision == "apply":
         resume = s.action == "set_param" and run.status == "paused"
         if not await send_to_run(run.id, commands_for(s.action, s.args, resume, **author, suggestion_id=s.id)):
             s.status, s.resolved_by, s.resolved_at = "pending", None, None
-            db.commit()
+            await asyncio.to_thread(db.commit)
             raise HTTPException(409, "Run is not connected")
         if s.action == "restart":
             restart_pending.add(run.id)
-        # The agent's other open suggestions were alternatives to this one, or are now out of date.
-        others = db.scalars(select(Suggestion).where(Suggestion.run_id == run.id, Suggestion.agent == s.agent,
-                                                     Suggestion.status == "pending")).all()
-        for r in others:
-            r.status, r.resolved_by, r.resolved_at = "dismissed", resolved_by, now()
-        resolved += others
-    probes = []
-    for r in resolved:  # a dismissed probe card means that probe will never run
-        p = db.get(Probe, r.args.get("probe_id")) if r.action == "probe" and r.status == "dismissed" else None
-        if p and p.status == "pending":
-            p.status, p.results, p.finished_at = "failed", {"error": "Dismissed"}, now()
-            probes.append(p)
-    db.commit()
+
+    def close_the_rest() -> list[Probe]:
+        if decision == "apply":
+            # The agent's other open suggestions were alternatives to this one, or are now out of date.
+            others = db.scalars(select(Suggestion).where(Suggestion.run_id == run.id, Suggestion.agent == s.agent,
+                                                         Suggestion.status == "pending")).all()
+            for r in others:
+                r.status, r.resolved_by, r.resolved_at = "dismissed", resolved_by, now()
+            resolved.extend(others)
+        probes = []
+        for r in resolved:  # a dismissed probe card means that probe will never run
+            p = db.get(Probe, r.args.get("probe_id")) if r.action == "probe" and r.status == "dismissed" else None
+            if p and p.status == "pending":
+                p.status, p.results, p.finished_at = "failed", {"error": "Dismissed"}, now()
+                probes.append(p)
+        db.commit()
+        return probes
+    probes = await asyncio.to_thread(close_the_rest)
     for r in resolved:
         bus.publish(run.id, {"type": "suggestion", "suggestion": suggestion_out(r)})
     for p in probes:

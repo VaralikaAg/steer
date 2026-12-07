@@ -58,9 +58,18 @@ export function fmtRange(schema: ParamSchema): string | undefined {
   if (hi !== undefined) return `At most ${fmtValue(hi)}`
 }
 
+export const isNumeric = (schema: ParamSchema) => schema.type === 'number' || schema.type === 'integer'
+
+/** Each param's value as its edit field holds it: booleans for checkboxes, text otherwise. */
+export const paramDrafts = (params: Param[]): Record<string, string | boolean> =>
+  Object.fromEntries(params.map((p) => [p.name, typeof p.value === 'boolean' ? p.value : String(p.value)]))
+
+/** An edit field's draft as the value to send: numbers for numeric params. */
+export const draftValue = ({ schema }: Param, draft: string | boolean): ParamValue => (isNumeric(schema) ? Number(draft) : draft)
+
 /** Why an edited value is invalid for its param's schema, or undefined if it's fine. */
 export function paramError({ schema }: Param, draft: string | boolean): string | undefined {
-  if (schema.type !== 'number' && schema.type !== 'integer') return undefined
+  if (!isNumeric(schema)) return undefined
   const n = Number(draft)
   if (draft === '' || !Number.isFinite(n)) return 'Enter a number'
   if (schema.type === 'integer' && !Number.isInteger(n)) return 'Enter a whole number'
