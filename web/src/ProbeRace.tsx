@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
+import uPlot from 'uplot'
 import { fmtStep, useAttempts } from './attempts'
-import { branchLabel, fmtValue } from './format'
+import { branchLabel, fmtMetric } from './format'
 import { align, extent, smooth, type Curve, type LiveCurves } from './metrics'
 import { css, useUplot } from './theme'
 import type { Probe, ProbeBranch } from './types'
@@ -9,8 +10,10 @@ import { input, panel, sectionTitle } from './ui'
 // shortcut: more than 8 branches would reuse colors; probes test a handful of settings, so cap the variants server-side if that changes.
 const seriesColor = (i: number) => `--series-${(i % 8) + 1}`
 
-/** How much lower the winner's final loss is than the current settings', as a whole percent (the figure the agents quote). */
+/** How much lower the winner's final loss is than the current settings', as a whole percent (the figure the agents quote).
+ * None when the current settings diverged: against a blown-up loss every winner reads as "100% lower". */
 function margin(branches: ProbeBranch[] | undefined, winner: number): number | undefined {
+  if (branches?.[0]?.diverged) return undefined
   const control = branches?.[0]?.final_loss
   const best = branches?.[winner]?.final_loss
   return control && best != null && control > 0 && best < control ? Math.round((1 - best / control) * 100) : undefined
@@ -33,7 +36,47 @@ function yRange(curves: Curve[]): [number, number] | undefined {
   return [lo - pad, hi + pad]
 }
 
-function RaceChart({ curves, winner, onHover }: { curves: Curve[]; winner: number | null; onHover: (step?: number) => void }) {
+/** Labels each diverged line "diverged" where it leaves the top of the chart, so it doesn't just vanish off the edge. */
+function divergedPlugin(diverged: boolean[]): uPlot.Plugin {
+  return {
+    hooks: {
+      draw: (u) => {
+        const { ctx, bbox } = u
+        const px = uPlot.pxRatio
+        const top = u.scales.y.max ?? Infinity
+        ctx.save()
+        ctx.font = `500 ${11 * px}px 'Hanken Grotesk', system-ui, sans-serif`
+        ctx.textBaseline = 'top'
+        diverged.forEach((d, i) => {
+          if (!d) return
+          const ys = u.data[i + 1]
+          const j = ys.findIndex((y) => y != null && y > top)
+          if (j < 0) return
+          // Left of where the line leaves (it climbs to the right), unless that would run past the y axis.
+          const label = 'diverged ↑'
+          const exit = u.valToPos(u.data[0][j], 'x', true)
+          const w = ctx.measureText(label).width
+          const x = exit - w - 6 * px >= bbox.left ? exit - w - 6 * px : exit + 6 * px
+          ctx.fillStyle = css(seriesColor(i))
+          ctx.fillText(label, x, bbox.top + 2 * px)
+        })
+        ctx.restore()
+      },
+    },
+  }
+}
+
+function RaceChart({
+  curves,
+  winner,
+  diverged,
+  onHover,
+}: {
+  curves: Curve[]
+  winner: number | null
+  diverged: boolean[]
+  onHover: (step?: number) => void
+}) {
   const n = curves.length
   const data = useMemo(() => align(curves), [curves])
   const range = useMemo(() => yRange(curves), [curves])
@@ -52,10 +95,11 @@ function RaceChart({ curves, winner, onHover }: { curves: Curve[]; winner: numbe
         })),
       ],
       hooks: { setCursor: [(u) => onHover(u.cursor.idx == null ? undefined : u.data[0][u.cursor.idx])] },
+      plugins: [divergedPlugin(diverged)],
     }),
     data,
     range,
-    [n, winner, onHover],
+    [n, winner, onHover, diverged.join()],
   )
   return <div ref={el} className="mt-4 w-full" />
 }
@@ -86,10 +130,11 @@ export function ProbeRace({ probes, live, picked, onPick }: { probes: Probe[]; l
     failed: `Failed: ${error ?? 'the test stopped before it finished.'}`,
   }[probe.status]
   const won = probe.winner
+  const controlDiverged = !!branches?.[0]?.diverged
   const pct = won != null ? margin(branches, won) : undefined
   const hasScores = branches?.some((b) => b.score != null)
   const lossHeader =
-    hover !== undefined ? `Smoothed, step ${hover.toLocaleString()}` : probe.status === 'done' ? 'Final loss' : 'Latest loss'
+    hover !== undefined ? `Step ${hover.toLocaleString()}` : probe.status === 'done' ? 'Final' : 'Latest'
   const lossOf = (i: number) => (hover !== undefined ? new Map(curves[i]).get(hover) : (branches?.[i]?.final_loss ?? curves[i].at(-1)?.[1]))
 
   return (
@@ -120,6 +165,14 @@ export function ProbeRace({ probes, live, picked, onPick }: { probes: Probe[]; l
         <p className="mt-5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
           {won === 0 ? (
             <span className="font-display text-[28px] leading-tight font-semibold">The current settings held up</span>
+          ) : controlDiverged ? (
+            <>
+              <span className="font-display text-[28px] leading-tight font-semibold">The current settings diverged</span>
+              <span className="text-base">
+                <span className="font-mono font-medium">{branchLabel(probe.variants, won)}</span> recovered
+                {branches?.[won]?.final_loss != null && <>, final loss <span className="font-mono">{fmtMetric(branches[won].final_loss!)}</span></>}
+              </span>
+            </>
           ) : (
             <>
               {pct !== undefined && <span className="font-display text-[44px] leading-none font-semibold tabular-nums">{pct}%</span>}
@@ -133,18 +186,23 @@ export function ProbeRace({ probes, live, picked, onPick }: { probes: Probe[]; l
         </p>
       )}
 
-      <RaceChart curves={curves} winner={won} onHover={setHover} />
+      <RaceChart curves={curves} winner={won} diverged={curves.map((_, i) => !!branches?.[i]?.diverged)} onHover={setHover} />
 
       <table className="mt-4 w-full text-sm">
         <thead className="border-b border-rule">
           <tr>
             <th className="py-2 pr-4 text-left font-medium text-muted">Setting</th>
             {hasScores && (
-              <th className="py-2 pr-4 text-right font-medium text-muted" title="The winner is the setting with the lowest average">
-                Average, last half
+              <th
+                className="py-2 pr-4 text-right font-medium whitespace-nowrap text-muted"
+                title="Average loss over the second half; the winner is the setting with the lowest"
+              >
+                Avg, 2nd half
               </th>
             )}
-            <th className="py-2 text-right font-medium text-muted">{lossHeader}</th>
+            <th className="py-2 text-right font-medium whitespace-nowrap text-muted" title="Smoothed loss">
+              {lossHeader}
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-rule">
@@ -168,8 +226,11 @@ export function ProbeRace({ probes, live, picked, onPick }: { probes: Probe[]; l
                   </span>
                   {b?.diverged && <span className="mt-0.5 block pl-[30px] text-xs text-bad">Diverged</span>}
                 </td>
-                {hasScores && <td className={`py-2.5 pr-4 text-right font-mono ${tone}`}>{b?.score == null ? '—' : fmtValue(b.score)}</td>}
-                <td className={`py-2.5 text-right font-mono ${tone}`}>{loss == null ? '—' : fmtValue(loss)}</td>
+                {hasScores && <td className={`py-2.5 pr-4 text-right font-mono ${tone}`}>{b?.score == null ? '—' : fmtMetric(b.score)}</td>}
+                <td className={`py-2.5 text-right font-mono ${tone}`}>
+                  {/* A diverged branch's last loss (e.g. 18,290) is noise; the row already says Diverged. */}
+                  {loss == null || (b?.diverged && hover === undefined) ? '—' : fmtMetric(loss)}
+                </td>
               </tr>
             )
           })}

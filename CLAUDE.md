@@ -17,7 +17,7 @@ Follow these instructions throughout this project.
 
 - The planning directory is:
 
-  `/Users/varalikaagarwal/Developer/Hackathon/SlayHacks/MarkdownFiles`
+  `../MarkdownFiles` (the `MarkdownFiles` folder next to this repo)
 
 - Read project plans and planning notes **only from this directory**.
 - Do not use plans from another folder, old chat context, or assumptions as a substitute.
@@ -57,6 +57,8 @@ Whenever the user gives an instruction that applies beyond the current task, add
 - **Pull the latest `main` before starting new work.** `git fetch`, check overlap with uncommitted files, then `git stash` → `git pull --ff-only` → `git stash pop`. Run the full suite on the merged code, and port upstream fixes to new code that needs them (e.g. `urgent=True` on every Watchdog pause).
 - **Test with the real thing.** Integrations are tested against the real library (W&B offline, a tiny Lightning/HF trainer, a 2-process gloo DDP run, a fake OpenAI-compatible HTTP server), not mocks of it.
 - **Use parallel subagents for multi-feature work: one per task.** Give each one its own files; the primary agent merges the changes, checks for clobbered edits and runs the full checks.
+- **No full paths with the username** in plans, the README or any repo file: use paths relative to the repo (e.g. `../MarkdownFiles`, `web/src/ui.tsx`).
+- **No roadmap in the README.** Future plans and known gaps live in `../MarkdownFiles/Steer — Future Roadmap.md`.
 - **Planning docs:** write roadmaps and build plans as `.md` files in `MarkdownFiles`. Keep the business model and pricing out of them, and treat each feature separately.
 - **Product decisions already made:**
   - Alerts are phone-only for now.

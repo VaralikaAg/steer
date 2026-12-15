@@ -87,7 +87,13 @@ export function useUplot(
         // Horizontal gridlines only: values are read across, steps from the markers and the hover readout.
         axes: [
           { ...axis, grid: { show: false } },
-          { ...axis, size: 52 },
+          // As many decimals as the tick spacing needs: uPlot's default stops at 3, so a loss settling at 1.0001 read "1, 1, 1".
+          {
+            ...axis,
+            values: (_u, splits, _i, _space, incr) => splits.map((v) => v.toFixed(Math.min(9, Math.max(0, -Math.floor(Math.log10(incr) + 1e-9))))),
+            // Wide enough for the longest label (e.g. 1.0000072 when a loss barely moves), so none is cut off at the edge.
+            size: (_u, values) => Math.max(52, ...(values ?? []).map((v) => v.length * 7.5 + 14)),
+          },
         ],
         ...rest,
       },

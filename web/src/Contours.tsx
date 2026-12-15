@@ -37,10 +37,11 @@ const LABEL_ANGLES = [0.3, 0.15, 0.45, -0.15, 0.62, -0.35].map((a) => a * Math.P
 function landscape(seed: string, w: number, h: number, ringsWanted?: number) {
   const r = rng(seed)
   const tall = w / h < 1.3
-  // Wide bands: basin right of centre, valley roughly level. Tall panels: the valley comes down from the top right,
-  // clear of a logo top left and text bottom left.
+  // Wide bands: basin right of centre, valley roughly level and above the middle, so the trail's end isn't hidden behind a
+  // page's action buttons (they sit level with the title's last line). Tall panels: the valley comes down from the top
+  // right, clear of a logo top left and text bottom left.
   const cx = w * (tall ? 0.4 + r() * 0.12 : 0.64 + r() * 0.14)
-  const cy = h * (tall ? 0.44 + r() * 0.1 : 0.46 + r() * 0.1)
+  const cy = tall ? h * (0.44 + r() * 0.1) : Math.max(h * (0.3 + r() * 0.08), Math.min(120, h / 2)) // 120: clear of the top bar
   const stretch = 1.6 + r() * 0.8 // basins are long valleys, not bowls
   const tilt = tall ? Math.PI - 0.5 - r() * 0.3 : (r() - 0.5) * 0.3
   const waves = [2, 3, 5].map((k) => ({ k, a: (0.05 + r() * 0.07) / Math.sqrt(k - 1), phase: r() * Math.PI * 2 }))

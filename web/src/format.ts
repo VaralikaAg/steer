@@ -23,11 +23,20 @@ export function fmtMinutes(m: number): string {
 
 export const fmtUsd = (v: number) => v.toLocaleString(undefined, { style: 'currency', currency: 'USD' })
 
-/** Compact param values: 0.0003 -> "3e-4", 0.123456 -> "0.1235". */
+/** Compact param values: 0.0003 -> "3e-4", 0.001 -> "0.001", 0.123456 -> "0.1235". */
 export function fmtValue(v: unknown): string {
   if (typeof v !== 'number') return String(v)
-  if (v !== 0 && Math.abs(v) < 1e-2) return v.toExponential(2).replace(/\.?0+e/, 'e')
+  if (v !== 0 && Math.abs(v) < 1e-3) return v.toExponential(2).replace(/\.?0+e/, 'e')
   return String(Number(v.toPrecision(4)))
+}
+
+/** Metric values (loss, acc) keep 4 significant digits, so 1.0002 reads "1.000", not a rounded "1"; 18290.4 -> "18,290". */
+export function fmtMetric(v: number): string {
+  if (!Number.isFinite(v)) return String(v)
+  const a = Math.abs(v)
+  if (a >= 1000) return v.toLocaleString(undefined, { maximumFractionDigits: 0 })
+  if (a !== 0 && a < 1e-3) return v.toExponential(2)
+  return v.toPrecision(4)
 }
 
 /** "Current settings" for the control (index 0), otherwise what the variant changes, e.g. "lr 5e-3". */

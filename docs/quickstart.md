@@ -1,6 +1,7 @@
 # Quickstart (60 seconds)
 
-You need a running Steer server. Use your team's URL, or start one locally as the
+You need a running Steer server. Use the hosted demo at [steer-kzir.onrender.com](https://steer-kzir.onrender.com)
+(set `STEER_SERVER=https://steer-kzir.onrender.com`), your team's URL, or start one locally as the
 [README](https://github.com/VaralikaAg/steer#quickstart) shows (it listens on `http://localhost:8000`).
 
 ## 1. Install the SDK

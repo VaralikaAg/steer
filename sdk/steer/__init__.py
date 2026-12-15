@@ -406,13 +406,13 @@ class _Run:
 
     def _snapshot(self) -> dict:
         """Everything a probe rewinds, kept off the training device: CPU copies, or a temp file on disk."""
-        import torch
-
         state = {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
                  "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
                  "params": {n: p.value for n, p in self.params.items()}, **_rng_state()}
         if self.probe_snapshot == "cpu":
             return _cpu_copy(state)
+        import torch
+
         fd, path = tempfile.mkstemp(prefix="steer-probe-", suffix=".pt")
         os.close(fd)
         try:
@@ -450,9 +450,9 @@ class _Run:
         p["curve"], p["k"] = [], 0
 
     def _restore(self, snap: dict) -> None:
-        import torch
-
         if "path" in snap:  # our own file, so weights_only=False is safe (it also holds the numpy RNG state)
+            import torch
+
             snap = torch.load(snap["path"], map_location="cpu", weights_only=False)
         self.model.load_state_dict(snap["model"])
         # load_state_dict may keep references to the tensors it's given, so never hand it the snapshot itself
@@ -692,8 +692,8 @@ class _Run:
 
 def _cpu_copy(x):
     """A deep copy with every tensor on the CPU (state dicts keep their type and _metadata)."""
-    torch = sys.modules["torch"]
-    if isinstance(x, torch.Tensor):
+    torch = sys.modules.get("torch")  # absent for a torch-free model (e.g. the pure-Python demo)
+    if torch is not None and isinstance(x, torch.Tensor):
         return x.detach().to("cpu", copy=True)
     if isinstance(x, dict):
         out = type(x)((k, _cpu_copy(v)) for k, v in x.items())
@@ -706,16 +706,17 @@ def _cpu_copy(x):
 
 
 def _rng_state() -> dict:
-    torch, np = sys.modules["torch"], sys.modules.get("numpy")
-    return {"py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    torch, np = sys.modules.get("torch"), sys.modules.get("numpy")
+    return {"py_rng": random.getstate(), "torch_rng": torch.get_rng_state() if torch is not None else None,
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch is not None and torch.cuda.is_available() else None,
             "np_rng": np.random.get_state() if np is not None else None}
 
 
 def _set_rng_state(snap: dict) -> None:
-    torch = sys.modules["torch"]
+    torch = sys.modules.get("torch")
     random.setstate(snap["py_rng"])
-    torch.set_rng_state(snap["torch_rng"])
+    if snap["torch_rng"] is not None:
+        torch.set_rng_state(snap["torch_rng"])
     if snap["cuda_rng"] is not None:
         torch.cuda.set_rng_state_all(snap["cuda_rng"])
     if snap["np_rng"] is not None:

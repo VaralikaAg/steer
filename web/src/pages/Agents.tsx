@@ -2,16 +2,28 @@ import { useState, type FormEvent } from 'react'
 import { api } from '../api'
 import { CrewGlyph, Log, LogRow, Who, type MarkKind } from '../crew'
 import { attemptAt, fmtStep, useAttempts, type Attempt } from '../attempts'
+import { ended, pendingOf } from '../status'
 import { branchLabel, cap, fmtTime, fmtValue, isNumeric, restartLabel } from '../format'
 import type { LiveCurves } from '../metrics'
 import { CREW, type Autonomy, type CrewName, type JournalEntry, type Policy, type Probe, type RunDetail, type Suggestion } from '../types'
 import { btn, btnPrimary, btnQuiet, ErrorText, input, panel, sectionTitle, Segmented } from '../ui'
 
 const AUTONOMY: { value: Autonomy; label: string; help: string }[] = [
-  { value: 'suggest', label: 'Suggest', help: 'Agents only suggest. Every action waits for you.' },
-  { value: 'approve', label: 'Approve', help: 'Agents can pause and save checkpoints on their own. Parameter changes wait for you.' },
-  { value: 'auto', label: 'Auto', help: 'Agents apply changes inside the policy limits. Anything else waits for you.' },
+  { value: 'suggest', label: 'Ask me', help: 'Agents only suggest. Every action waits for you.' },
+  {
+    value: 'approve',
+    label: 'Ask for changes',
+    help: 'Recommended. Agents can pause and save checkpoints on their own. Parameter changes wait for you.',
+  },
+  { value: 'auto', label: 'Automatic', help: 'Agents apply changes inside the policy limits. Anything else waits for you.' },
 ]
+
+const ROLE: Record<CrewName, string> = {
+  watchdog: 'Watches the loss curve',
+  doctor: 'Diagnoses problems and proposes fixes',
+  experimenter: 'Tests fixes side by side',
+  scribe: "Keeps the run's notes",
+}
 
 function title(s: Suggestion, run: RunDetail): string {
   if (s.action === 'restart') return restartLabel(s.args.source ?? 'fresh', s.args.params, s.args.reset_optimizer ?? true)
@@ -24,7 +36,7 @@ function title(s: Suggestion, run: RunDetail): string {
   return `${s.args.name} ${current === undefined ? '' : `${fmtValue(current)} → `}${fmtValue(s.args.value)}`
 }
 
-type Duty = { state: string; detail?: string; active?: boolean }
+type Duty = { state: string; detail?: string; active?: boolean; off?: boolean }
 
 /** What each crew member is doing right now, read off the journal, the latest probe and the pending suggestions. */
 function duties(
@@ -35,13 +47,13 @@ function duties(
   pending: Suggestion[],
   attempts: Attempt[],
 ): Record<CrewName, Duty> {
-  const ended = run.status === 'finished' || run.status === 'crashed'
+  const over = ended(run)
   const last = (agent: CrewName, kind?: string) => journal.findLast((j) => j.agent === agent && (!kind || j.kind === kind))
   const at = (e: JournalEntry) => fmtStep(e.step, attempts)
 
   const alert = last('watchdog', 'alert')
   const watchdog: Duty = {
-    state: ended
+    state: over
       ? 'Off watch. The run has ended.'
       : !run.live
         ? 'Waiting for the run to reconnect'
@@ -49,7 +61,7 @@ function duties(
           ? 'Holding while the run is paused'
           : 'Watching every step',
     detail: alert ? `Last alert at ${at(alert)}: ${alert.message}` : 'No alerts so far.',
-    active: !ended && run.live && run.status === 'running',
+    active: !over && run.live && run.status === 'running',
   }
 
   const doc = last('doctor')
@@ -58,10 +70,12 @@ function duties(
     doc?.kind === 'thought'
       ? { state: 'Thinking…', detail: doc.message, active: true }
       : fixes
-        ? { state: `Suggested ${fixes === 1 ? 'a fix' : `${fixes} fixes`}. ${fixes === 1 ? 'It waits' : 'They wait'} below for a decision.` }
-        : doc
+        ? { state: `Suggested ${fixes === 1 ? 'a fix' : `${fixes} fixes`}. ${fixes === 1 ? 'It waits' : 'They wait'} above for a decision.` }
+        : doc?.message.startsWith("I'm off")
+          ? { state: 'Off', off: true }
+          : doc
           ? { state: `Diagnosed the run at ${at(doc)}`, detail: doc.message }
-          : ended
+          : over
             ? { state: 'Off duty. The run has ended.' }
             : { state: 'On call', detail: 'Wakes when the Watchdog raises an alert, or when someone asks.' }
 
@@ -113,7 +127,23 @@ function duties(
   return { watchdog, doctor, experimenter, scribe }
 }
 
-/** The crew roster with each agent's live state, autonomy, suggestions waiting on a person, and the policy limits. */
+/** An agent's detail line, two lines at most until opened (a Doctor diagnosis runs long). Keyed by text, so a new one starts closed. */
+function Detail({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const long = text.length > 90 // about two lines at the aside's width
+  return (
+    <p className="mt-0.5 text-sm text-muted">
+      <span className={open ? '' : 'line-clamp-2'}>{text}</span>
+      {long && (
+        <button type="button" className="text-ink underline decoration-rule underline-offset-4 hover:decoration-ink" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {open ? 'Less' : 'More'}
+        </button>
+      )}
+    </p>
+  )
+}
+
+/** The crew roster with each agent's live state, autonomy and the policy limits. Pending suggestions show in DecisionBanner. */
 export function CrewPanel({
   run,
   suggestions,
@@ -121,6 +151,7 @@ export function CrewPanel({
   probes,
   live,
   blocked,
+  experimentsHref,
 }: {
   run: RunDetail
   suggestions: Suggestion[]
@@ -128,12 +159,12 @@ export function CrewPanel({
   probes: Probe[]
   live: LiveCurves
   blocked?: string
+  /** The run's Experiments tab, linked from the Experimenter once it has run one. */
+  experimentsHref?: string
 }) {
   const [error, setError] = useState<string>()
   const [asked, setAsked] = useState(false)
-  const ended = run.status === 'finished' || run.status === 'crashed'
-  // Oldest first: an agent posts its alternatives best first. Nothing can be applied to an ended run.
-  const pending = ended ? [] : suggestions.filter((s) => s.status === 'pending').toSorted((a, b) => a.id - b.id)
+  const pending = pendingOf(run, suggestions)
   const level = AUTONOMY.find((a) => a.value === run.policy.autonomy) ?? AUTONOMY[1]
   // Readers who can't act (shared link, viewer, ended or disconnected run) see the state without the controls.
   const canEdit = !blocked
@@ -150,7 +181,7 @@ export function CrewPanel({
 
   return (
     <section aria-label="Crew">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <h2 className={sectionTitle}>Crew</h2>
         {canEdit ? (
           <Segmented label="Agent autonomy" value={level.value} options={AUTONOMY} onChange={setAutonomy} />
@@ -178,10 +209,23 @@ export function CrewPanel({
               </span>
               <div className="min-w-0">
                 <p className="font-display text-base leading-6 font-semibold text-sea">{cap(agent)}</p>
-                <p className="text-sm" aria-live={d.active ? 'polite' : undefined}>
-                  {d.state}
+                <p className="text-xs text-muted">{ROLE[agent]}</p>
+                <p className="mt-1 text-sm" aria-live={d.active ? 'polite' : undefined}>
+                  {d.off && run.role === 'owner' ? (
+                    // A shared link's reader is a viewer, so only the project's owners get the link.
+                    <a href={`#/projects/${run.project_id}/ai`} className="underline decoration-rule underline-offset-4 hover:decoration-ink">
+                      Off: add an AI key
+                    </a>
+                  ) : (
+                    d.state
+                  )}
                 </p>
-                {d.detail && <p className="mt-0.5 line-clamp-2 text-sm text-muted">{d.detail}</p>}
+                {d.detail && <Detail key={d.detail} text={d.detail} />}
+                {agent === 'experimenter' && probes.length > 0 && experimentsHref && (
+                  <a href={experimentsHref} className="mt-1 inline-block text-sm underline decoration-rule underline-offset-4 hover:decoration-ink">
+                    See the results
+                  </a>
+                )}
                 {agent === 'doctor' && canEdit && (
                   <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
                     <button className={`${btn} h-8`} onClick={ask} disabled={thinking}>
@@ -200,17 +244,6 @@ export function CrewPanel({
         })}
       </ol>
       <ErrorText>{error}</ErrorText>
-
-      {pending.length > 0 && (
-        <div className="mt-6">
-          <h3 className="text-sm font-medium">{canEdit ? 'Waiting for you' : 'Waiting for a decision'}</h3>
-          <ul className="mt-2 space-y-3" aria-label="Suggestions waiting for a decision">
-            {pending.map((s) => (
-              <SuggestionCard key={s.id} s={s} run={run} canAct={canEdit} />
-            ))}
-          </ul>
-        </div>
-      )}
 
       {canEdit && (
         <details className="mt-4">
@@ -331,6 +364,21 @@ function LimitsForm({ run }: { run: RunDetail }) {
       </fieldset>
       <ErrorText>{state.error}</ErrorText>
     </form>
+  )
+}
+
+/** Suggestions waiting on a person, above the charts so the one thing that needs you comes first. */
+export function DecisionBanner({ run, pending, canAct }: { run: RunDetail; pending: Suggestion[]; canAct: boolean }) {
+  if (!pending.length) return null
+  return (
+    <section aria-label="Suggestions waiting for a decision" className="mb-8">
+      <h2 className={sectionTitle}>{canAct ? 'Steer needs your decision' : 'Waiting for a decision'}</h2>
+      <ul className="mt-3 grid gap-3 md:grid-cols-2">
+        {pending.map((s) => (
+          <SuggestionCard key={s.id} s={s} run={run} canAct={canAct} />
+        ))}
+      </ul>
+    </section>
   )
 }
 

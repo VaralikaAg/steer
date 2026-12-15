@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, useApi } from '../api'
-import { fmtMinutes, fmtValue } from '../format'
+import { fmtMetric, fmtMinutes } from '../format'
 import { align, clippedRange, extent, orderMetricNames, smooth, type Curve } from '../metrics'
 import { css, seriesColor, useUplot } from '../theme'
 import type { MetricsResponse, ProjectInfo, Run } from '../types'
@@ -125,8 +125,8 @@ export function ComparePage({ projectId, runIds, metric: urlMetric }: { projectI
                   </td>
                   <td className={`${td} hidden sm:table-cell`}>{r && <Status status={r.status} live={r.live} />}</td>
                   <td className={`${td} hidden text-right tabular-nums sm:table-cell`}>{r?.current_step.toLocaleString()}</td>
-                  <td className={`${td} text-right font-mono`}>{best === undefined ? '—' : fmtValue(best)}</td>
-                  <td className={`${td} text-right font-mono`}>{ys.length ? fmtValue(ys[ys.length - 1]) : '—'}</td>
+                  <td className={`${td} text-right font-mono`}>{best === undefined ? '—' : fmtMetric(best)}</td>
+                  <td className={`${td} text-right font-mono`}>{ys.length ? fmtMetric(ys[ys.length - 1]) : '—'}</td>
                   <td className={`${td} text-right tabular-nums`}>
                     {r?.agent_fixes ? (
                       <span title={`Saved ${fmtMinutes(r.gpu_minutes_saved)} of GPU time`} className="font-medium text-signal">

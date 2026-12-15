@@ -2,13 +2,58 @@
 
 **Steer is an agent crew that lives inside your training run.** It watches the run, diagnoses problems, and runs its own short experiments from the current checkpoint. It applies the winning fix and remembers what worked, all within limits you set. You can write a new agent in about 20 lines.
 
+[![PyPI](https://img.shields.io/pypi/v/steer-ml?label=pip%20install%20steer-ml)](https://pypi.org/project/steer-ml/)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://pypi.org/project/steer-ml/)
+[![Docs](https://img.shields.io/badge/docs-mkdocs-blue)](https://steer-kzir.onrender.com/docs/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+| | |
+|---|---|
+| **Live demo** | [steer-kzir.onrender.com](https://steer-kzir.onrender.com) (free tier: the first load can take about a minute to wake up) |
+| **Docs** | [steer-kzir.onrender.com/docs](https://steer-kzir.onrender.com/docs/) |
+| **Python SDK** | [`pip install steer-ml`](https://pypi.org/project/steer-ml/) (Python 3.10+) |
+| **Benchmark** | [100 broken runs, with and without Steer](benchmark/) |
+
 ![Steer demo: live charts, a learning-rate change, then the Activity tab](docs/demo.gif)
 
-**New here?** The [60-second quickstart](docs/quickstart.md) gets a live run on your dashboard. Full docs live in [`docs/`](docs/index.md); preview them with `pip install mkdocs && mkdocs serve`.
+## Try it in two minutes (hosted)
+
+1. Open the [live demo](https://steer-kzir.onrender.com), sign up, create a project, then create an API key on the project page (`sk_…`, shown once).
+2. Install the SDK and run the no-GPU [quickstart script](docs/quickstart.md#3-add-steer-to-your-loop):
+
+```bash
+pip install steer-ml
+STEER_API_KEY=sk_... STEER_SERVER=https://steer-kzir.onrender.com python train.py
+```
+
+3. Open the link the SDK prints and change `lr` from the dashboard while it trains.
+
+## Does it work? The benchmark
+
+We broke the same small training run four ways and ran each one 5 times without Steer and with it, on CPU, with nobody watching. Numbers are held-out accuracy (mean of 5 seeds; a healthy run reaches 71-74%, chance is 10%).
+
+| Broken run | Without Steer | Steer, no AI key | Steer + Doctor (fixed fix menu, no AI) |
+|---|---|---|---|
+| **Learning-rate spike mid-run** (a schedule bug multiplies lr by 30 at step 600) | 14%, broken 5/5 | caught at step 601 in 5/5, paused | **71%, recovered 5/5** (healthy: 71%) |
+| **Learning rate far too high** (SGD lr 1.0 from the start) | 14%, broken 5/5 | caught at step ~420 in 5/5, paused; 86% less compute burned | 25%, recovered 1/5 |
+| **Stalled run** (Adam lr 1e-6) | 17%, stuck 5/5 | caught at step ~460 in 5/5, paused; 84% less compute burned | 39%, improved 5/5, not recovered |
+| **Corrupt batches** (every 25th batch scaled x100 from step 600) | 15%, broken 5/5 | caught at step 600 in 5/5, paused | 14%, paused 5/5 |
+
+![A learning-rate spike at step 600, with and without Steer](docs/lr_spike_rescue.png)
+
+**What this shows.** Steer caught the fault in all 60 runs it watched, and stopped the run before it wasted the rest of its budget. When the problem can be fixed in place, as with a learning rate that jumps mid-run, the Doctor and Experimenter fixed it with nobody watching: the run finished at the same accuracy as one that never broke, while without Steer it collapsed to chance. The fixed-menu Doctor here has no AI. It offers the same four fixes every time (lr x0.1, x0.01, x10, clip gradients at 1), and the Experimenter's probes pick the winner, so this column is a floor for what the LLM Doctor can do.
+
+**Where it doesn't help yet.** A learning rate that kills the network in its first 50 steps is caught around step 420, after the network is already dead, so a fix in place can't save it; it needs a restart, which always waits for a person. Corrupt batches trip the guardrail again on every bad batch, so the run keeps pausing. Both are fixable, and the benchmark will show it when they are.
+
+Reproduce it with `python benchmark/bench/run_benchmark.py --steer-repo .` (about 7 minutes on a 4-core CPU, no GPU). The method, full tables, what each agent did, and how to add the LLM Doctor column are in [`benchmark/`](benchmark/).
+
+## How it works
 
 ![Architecture](docs/architecture.svg)
 
-## Quickstart
+## Run your own server
+
+Needs **Python 3.10+** for the SDK. The server is tested and deployed on **Python 3.14** (a plain `venv` as below; a conda env works too). Building the dashboard needs **Node 20.19+ or 22.12+**.
 
 ```bash
 # 1. Install the server and SDK, build the dashboard, start the server
@@ -155,16 +200,7 @@ cd web && npm run build && npm run lint
 
 ## Layout
 
-`sdk/steer/` is the SDK and `steer mcp`. `server/steer_server/` is the FastAPI app: `agents/`, `policy.py`, `memory.py`, `notify.py`, `llm.py`, `ws.py`, `api.py`. `web/` is the React + Vite dashboard. `examples/` holds the CIFAR script, the Colab notebook and the GradClip plugin.
-
-## Roadmap / not built yet
-
-- No email verification or password reset yet. GitHub/Google login is planned (an `oauth_accounts` table).
-- The event bus and login rate limiter live in one process. Scaling out needs Postgres LISTEN/NOTIFY or Redis.
-- There's no `steer agent add` CLI. Plugins are loaded with `STEER_AGENTS`.
-- `steer mcp` logs in with email and password. There are no scoped MCP tokens.
-- Multi-GPU is DDP only (rank 0 talks to Steer and broadcasts each command). Probes are off under DDP, and FSDP isn't supported yet. See [Big models](docs/big-models.md).
-- Planned: a cross-machine fork daemon, fleet-wide agents, shared community memory, and an RL-learned autopilot policy.
+`sdk/steer/` is the SDK and `steer mcp`. `server/steer_server/` is the FastAPI app: `agents/`, `policy.py`, `memory.py`, `notify.py`, `llm.py`, `ws.py`, `api.py`. `web/` is the React + Vite dashboard. `examples/` holds the CIFAR script, the Colab notebook and the GradClip plugin. `benchmark/` holds the with/without-Steer benchmark. `docs/` is the [docs site](https://steer-kzir.onrender.com/docs/) (`mkdocs serve` to preview).
 
 ## License
 

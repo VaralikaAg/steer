@@ -1,0 +1,82 @@
+{
+ "healthy/lr_too_high": {
+  "val_acc_mean": 0.71005859375,
+  "outcome": "5/5 healthy"
+ },
+ "healthy/lr_spike": {
+  "val_acc_mean": 0.71005859375,
+  "outcome": "5/5 healthy"
+ },
+ "healthy/exploding_grads": {
+  "val_acc_mean": 0.71005859375,
+  "outcome": "5/5 healthy"
+ },
+ "healthy/lr_too_low": {
+  "val_acc_mean": 0.7376953125,
+  "outcome": "5/5 healthy"
+ },
+ "baseline/lr_too_high": {
+  "val_acc_mean": 0.139208984375,
+  "outcome": "5/5 ended broken"
+ },
+ "baseline/lr_spike": {
+  "val_acc_mean": 0.139208984375,
+  "outcome": "5/5 ended broken"
+ },
+ "baseline/exploding_grads": {
+  "val_acc_mean": 0.148974609375,
+  "outcome": "5/5 ended broken"
+ },
+ "baseline/lr_too_low": {
+  "val_acc_mean": 0.169091796875,
+  "outcome": "5/5 ended broken"
+ },
+ "steer_nokey/lr_too_high": {
+  "val_acc_mean": 0.13876953125,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_nokey/lr_spike": {
+  "val_acc_mean": 0.32763671875,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_nokey/exploding_grads": {
+  "val_acc_mean": 0.291552734375,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_nokey/lr_too_low": {
+  "val_acc_mean": 0.12041015625,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_gradclip/lr_too_high": {
+  "val_acc_mean": 0.1455078125,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_gradclip/lr_spike": {
+  "val_acc_mean": 0.32763671875,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_gradclip/exploding_grads": {
+  "val_acc_mean": 0.1251953125,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_gradclip/lr_too_low": {
+  "val_acc_mean": 0.119921875,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_menu/lr_too_high": {
+  "val_acc_mean": 0.251806640625,
+  "outcome": "1/5 recovered, 4/5 paused for a person"
+ },
+ "steer_menu/lr_spike": {
+  "val_acc_mean": 0.709912109375,
+  "outcome": "5/5 recovered"
+ },
+ "steer_menu/exploding_grads": {
+  "val_acc_mean": 0.144580078125,
+  "outcome": "5/5 paused for a person"
+ },
+ "steer_menu/lr_too_low": {
+  "val_acc_mean": 0.392578125,
+  "outcome": "5/5 improved, not recovered"
+ }
+}
