@@ -164,7 +164,10 @@ class Scribe(Agent):
         else:
             text += f"{label(winner.get('params') or {})} won"
             wl, bl = winner.get("final_loss"), base.get("final_loss") if base else None
-            if _numeric(wl) and _numeric(bl) and bl:
+            if base and base.get("diverged"):  # a blown-up baseline makes any % read as "100% lower"
+                text += f" with final loss {fmt(wl)}, while the current settings diverged" if _numeric(wl) else \
+                    ", while the current settings diverged"
+            elif _numeric(wl) and _numeric(bl) and bl:
                 text += (f", loss {abs(bl - wl) / abs(bl):.0%} {'lower' if wl <= bl else 'higher'} "
                          "than the current settings")
             elif _numeric(wl):

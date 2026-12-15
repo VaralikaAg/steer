@@ -1,15 +1,30 @@
 [project]
 name = "steer-ml"
-version = "0.1.2"
-description = "Live control of ML training runs"
-readme = {text = "Steer: an agent crew that lives inside your training run. Docs and quickstart: https://github.com/VaralikaAg/steer", content-type = "text/markdown"}
+version = "0.1.3"
+description = "An agent crew that lives inside your training run: it watches, diagnoses, tests fixes from a checkpoint and applies the winner."
+readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]  # a copy of the repo LICENSE: setuptools only packs files inside sdk/
 requires-python = ">=3.10"
 dependencies = ["websockets>=13", "pydantic>=2"]
+keywords = ["machine-learning", "deep-learning", "pytorch", "training", "hyperparameters", "agents", "llm", "mlops"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [project.urls]
 Homepage = "https://github.com/VaralikaAg/steer"
+Documentation = "https://steer-kzir.onrender.com/docs/"
+"Live demo" = "https://steer-kzir.onrender.com"
 Source = "https://github.com/VaralikaAg/steer"
 Issues = "https://github.com/VaralikaAg/steer/issues"
 

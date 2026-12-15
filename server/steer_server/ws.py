@@ -1,9 +1,11 @@
-"""WebSockets: /ws/run for training processes (API key), /ws/dash/{run_id} for dashboards (session cookie).
+"""WebSockets: /ws/run for training processes (API key), /ws/dash/{run_id} and /ws/project/{project_id} for
+dashboards (session cookie).
 
 SDK -> server: hello, metrics, change_applied, event, bye, probe_started, probe_metrics, probe_result
                (hello carries restartable/attempt; it is re-sent mid-connection when they change)
 server -> SDK:  welcome, set_param, pause, resume, checkpoint, probe, restart
 server -> dash: every SDK message after persistence, run status updates, and agent/suggestion/policy/probe messages
+server -> project page: {"type": "run", "run": {id, status, live}} when a run connects or changes status
 """
 import asyncio
 import json
@@ -151,6 +153,24 @@ def _project_for_key(key: str) -> int | None:
         return auth.project_for_key(db, key)
 
 
+def project_channel(project_id: int) -> tuple[str, int]:
+    """The bus key for a project page; a tuple can't collide with a run id."""
+    return ("project", project_id)
+
+
+def _publish_status(project_id: int, run_id: int, msg: dict) -> None:
+    """A run's status change goes to its run page and, as a `run` message, to its project page."""
+    bus.publish(run_id, msg)
+    bus.publish(project_channel(project_id), {"type": "run", "run": {"id": run_id, "status": msg["status"],
+                                                                     "live": msg["live"]}})
+
+
+def _project_access(project_id: int, token: str | None) -> tuple[int, int] | None:
+    with SessionLocal() as db:
+        user = auth.user_from_token(db, token)
+        return (project_id, user.id) if user and auth.role_in(db, user.id, project_id) else None
+
+
 def _dash_access(run_id: int, token: str | None) -> tuple[int, int] | None:
     """(project_id, user_id) if this session cookie's user is a member of the run's project."""
     with SessionLocal() as db:
@@ -181,8 +201,8 @@ async def run_socket(ws: WebSocket):
         if old is not None:  # a stale socket from before a reconnect
             await old.close()
         await ws.send_json({"type": "welcome", "run_id": run_id})
-        bus.publish(run_id, {"type": "status", "status": status, "live": True,
-                             "restartable": _track_restartable(run_id, hello)})
+        _publish_status(project_id, run_id, {"type": "status", "status": status, "live": True,
+                                             "restartable": _track_restartable(run_id, hello)})
         runtime.start(run_id)
         while True:
             raw = await ws.receive_text()
@@ -190,8 +210,8 @@ async def run_socket(ws: WebSocket):
                 msg = _loads(raw)
                 if msg.get("type") == "hello":  # params registered after connecting
                     _, status = await asyncio.to_thread(_hello, project_id, {**msg, "run_id": run_id})
-                    bus.publish(run_id, {"type": "status", "status": status, "live": True,
-                                         "restartable": _track_restartable(run_id, msg)})
+                    _publish_status(project_id, run_id, {"type": "status", "status": status, "live": True,
+                                                         "restartable": _track_restartable(run_id, msg)})
                     continue
                 status, probe, dismissed = await asyncio.to_thread(_persist, run_id, msg)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, DataError, IntegrityError) as e:
@@ -204,7 +224,8 @@ async def run_socket(ws: WebSocket):
             for s in dismissed:
                 bus.publish(run_id, {"type": "suggestion", "suggestion": s})
             if status:
-                bus.publish(run_id, {"type": "status", "status": status, "live": msg.get("type") != "bye"})
+                _publish_status(project_id, run_id, {"type": "status", "status": status,
+                                                     "live": msg.get("type") != "bye"})
             if msg.get("type") == "bye":
                 await ws.close()
                 break
@@ -217,17 +238,29 @@ async def run_socket(ws: WebSocket):
             restart_pending.discard(run_id)
             status = await asyncio.to_thread(_disconnected, run_id)
             runtime.stop(run_id, ended=status in ("finished", "crashed"))
-            bus.publish(run_id, {"type": "status", "status": status, "live": False, "restartable": False})
+            _publish_status(project_id, run_id, {"type": "status", "status": status, "live": False,
+                                                 "restartable": False})
 
 
 @router.websocket("/ws/dash/{run_id}")
 async def dash_socket(ws: WebSocket, run_id: int):
-    watcher = await asyncio.to_thread(_dash_access, run_id, ws.cookies.get(auth.COOKIE))
+    await _watch(ws, run_id, await asyncio.to_thread(_dash_access, run_id, ws.cookies.get(auth.COOKIE)))
+
+
+@router.websocket("/ws/project/{project_id}")
+async def project_socket(ws: WebSocket, project_id: int):
+    """A project page's live list: a `run` message whenever one of its runs starts or changes status."""
+    watcher = await asyncio.to_thread(_project_access, project_id, ws.cookies.get(auth.COOKIE))
+    await _watch(ws, project_channel(project_id), watcher)
+
+
+async def _watch(ws: WebSocket, channel, watcher: tuple[int, int] | None):
+    """Forward one bus channel to a browser until it leaves or the watcher is removed from the project."""
     await ws.accept()  # accept first: a close before accept reaches browsers as 1006, not 4403
     if watcher is None:
         await ws.close(code=4403)
         return
-    q = bus.subscribe(run_id)
+    q = bus.subscribe(channel)
     watchers[watcher].add(q)
     # Forward bus messages; the receive task only exists to notice the browser going away.
     receiver = asyncio.create_task(ws.receive_text())
@@ -247,7 +280,7 @@ async def dash_socket(ws: WebSocket, run_id: int):
         pass
     finally:
         receiver.cancel()
-        bus.unsubscribe(run_id, q)
+        bus.unsubscribe(channel, q)
         watchers[watcher].discard(q)
         if not watchers[watcher]:
             del watchers[watcher]

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { api, useApi } from '../api'
 import { attemptAt, attemptsOf, AttemptsContext, fmtStep, useAttempts } from '../attempts'
 import { Chart, type Marker } from '../Chart'
-import { draftValue, fmtMinutes, fmtRange, fmtTime, fmtValue, isNumeric, paramDrafts, paramError, parseDate } from '../format'
+import { draftValue, fmtMetric, fmtMinutes, fmtRange, fmtTime, fmtValue, isNumeric, paramDrafts, paramError, parseDate } from '../format'
 import { lossPoints, mergeMetrics, orderMetricNames, type LiveCurves, type Metrics } from '../metrics'
 import { ProbeRace } from '../ProbeRace'
 import { ParamField, RestartButton } from '../Restart'
@@ -20,8 +20,10 @@ import type {
   Suggestion,
   User,
 } from '../types'
+import { isCrew } from '../types'
 import { Log, LogRow, Mark, Who, type MarkKind } from '../crew'
-import { AgentFeed, CrewPanel, Postmortem, RunJournal } from './Agents'
+import { AgentFeed, CrewPanel, DecisionBanner, Postmortem, RunJournal } from './Agents'
+import { pendingOf, runSentence } from '../status'
 import { btn, btnPrimary, btnQuiet, CopyButton, Empty, ErrorText, input, PageHeader, panel, sectionTitle, Segmented, Status } from '../ui'
 
 type SendCommand = (cmd: Command) => Promise<void>
@@ -192,7 +194,7 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
   const markers = useMemo<Marker[]>(
     () => [
       ...changes.map((c) => ({ step: c.step, label: `${c.param} ${fmtValue(c.old_value)} → ${fmtValue(c.new_value)}` })),
-      ...probes.map((p) => ({ step: p.step, label: `Tested ${p.variants.length} settings`, probe: true })),
+      ...probes.map((p) => ({ step: p.step, label: `${p.status === 'running' || p.status === 'pending' ? 'Testing' : 'Tested'} ${p.variants.length} settings`, probe: true })),
     ],
     [changes, probes],
   )
@@ -205,13 +207,19 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
 
   const canShare = !share && run?.role !== 'viewer'
   // The tab lives in the URL (#/runs/7/activity) so refresh and shared links keep it; unknown or forbidden ones fall back.
-  const tab: Tab = urlTab === 'activity' || (urlTab === 'share' && canShare) ? urlTab : 'overview'
+  // Experiments used to live in Overview (#/runs/7/overview/12): those links open the Experiments tab.
+  const tab: Tab =
+    urlTab === 'activity' || urlTab === 'experiments' || (urlTab === 'share' && canShare)
+      ? urlTab
+      : urlTab === 'overview' && probe
+        ? 'experiments'
+        : 'overview'
   const loaded = !!run
   useEffect(() => {
     // A fallback rewrites the URL so it says what's shown (no hashchange, so no extra render or history entry).
     if (loaded && (urlTab ?? 'overview') !== tab)
-      history.replaceState(null, '', tabHash(id, share, tab))
-  }, [loaded, urlTab, tab, share, id])
+      history.replaceState(null, '', tabHash(id, share, tab) + (tab === 'experiments' && probe ? `/${probe}` : ''))
+  }, [loaded, urlTab, tab, share, id, probe])
 
   if (!run) return error ? <ErrorText>{error}</ErrorText> : <p className="text-muted">Loading run…</p>
 
@@ -230,14 +238,28 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
   const postmortem = ended ? journal.findLast((j) => j.agent === 'scribe' && j.kind === 'postmortem') : undefined
   const latest = primary ? metrics[primary][1].at(-1) : undefined
   const now = attemptAt(run.current_step, attempts)
+  const pending = pendingOf(run, suggestions)
+  const sentence = runSentence({
+    run,
+    journal,
+    pending,
+    probe: probes[0],
+    metric: primary,
+    values: primary ? metrics[primary][1] : undefined,
+    canAct: !blocked,
+    attempts,
+  })
   const restartable = !!run.restartable && !blocked && (run.status === 'running' || run.status === 'paused')
   const facts = [
     ['Model', run.model_family],
     ['Optimizer', run.optimizer],
     ['GPU', run.gpu_info?.name],
     ['Started', fmtTime(run.started_at)],
-    ['Agent fixes', run.agent_fixes ? `${run.agent_fixes}, saved ${fmtMinutes(run.gpu_minutes_saved)} of GPU time` : undefined],
   ].filter((f): f is [string, string] => !!f[1])
+  const lastFix = changes.findLast((c) => isCrew(c.author))
+  const fixes = run.agent_fixes
+    ? `${run.agent_fixes === 1 && lastFix ? `${lastFix.param} ${fmtValue(lastFix.old_value)} → ${fmtValue(lastFix.new_value)} at ${fmtStep(lastFix.step, attempts)}` : `${run.agent_fixes} fixes`} · saved ${fmtMinutes(run.gpu_minutes_saved)} of GPU time`
+    : undefined
 
   return (
     <AttemptsContext value={attempts}>
@@ -263,6 +285,9 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
       >
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
           <Status status={run.status} live={run.live} />
+          <p className="text-sm" aria-live="polite">
+            {sentence}
+          </p>
           {!socketUp && !share && <span className="text-sm text-warn">Live updates dropped. Reconnecting…</span>}
           {run.share_expires_at && (
             <span className="text-sm text-muted">Read-only link · expires {fmtTime(run.share_expires_at)}</span>
@@ -270,11 +295,12 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
         </div>
         <dl className="mt-8 flex flex-wrap items-end gap-x-10 gap-y-6">
           <Readout label={now.attempt > 1 ? `Step, attempt ${now.attempt}` : 'Step'} value={now.step.toLocaleString()} big />
-          {latest !== undefined && <Readout label={`Latest ${primary}`} value={fmtValue(latest)} big />}
-          <div className="flex flex-wrap gap-x-8 gap-y-4 sm:border-l sm:border-rule sm:pl-10">
+          {latest !== undefined && <Readout label={`Latest ${primary}`} value={fmtMetric(latest)} big />}
+          <div className="flex flex-wrap gap-x-8 gap-y-4 lg:border-l lg:border-rule lg:pl-10">
             {facts.map(([label, value]) => (
               <Readout key={label} label={label} value={value} />
             ))}
+            {fixes && <Readout label="Agent fixes" value={fixes} href={tabHash(id, share, 'activity')} />}
           </div>
         </dl>
       </PageHeader>
@@ -284,6 +310,7 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
         onChange={(t) => (location.hash = tabHash(id, share, t))}
         tabs={[
           { value: 'overview', label: 'Overview' },
+          ...(probes.length || tab === 'experiments' ? [{ value: 'experiments' as const, label: `Experiments (${probes.length})` }] : []),
           { value: 'activity', label: `Activity (${changes.length + journal.length})` },
           ...(canShare ? [{ value: 'share' as const, label: 'Share' }] : []),
         ]}
@@ -291,9 +318,11 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
 
       <div role="tabpanel" id={`run-panel-${tab}`} aria-labelledby={`run-tab-${tab}`}>
       {tab === 'overview' && postmortem && <Postmortem entry={postmortem} />}
+      {tab === 'overview' && <DecisionBanner run={run} pending={pending} canAct={!blocked} />}
       {tab === 'overview' && (
-        <div className="grid items-start gap-x-10 gap-y-12 lg:grid-cols-[minmax(0,1fr)_320px]">
-          <div className="min-w-0 space-y-6">
+        // Parameters sit under the chart (the main control, kept above the crew roster on a phone); the crew takes the side.
+        <div className="grid items-start gap-x-10 gap-y-10 lg:grid-cols-[minmax(0,1fr)_320px] lg:gap-y-12">
+          <div className="min-w-0 space-y-10">
             <section aria-label="Metrics" className={`${panel} p-4 sm:p-6`}>
               {!primary ? (
                 <Empty>No metrics yet. They appear once the training script calls steer.step().</Empty>
@@ -310,21 +339,10 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
                 </>
               )}
             </section>
-            <ProbeRace
-              probes={probes}
-              live={probeCurves}
-              picked={probe}
-              // The picked experiment is in the URL (#/runs/7/overview/12) so reload and shared links keep it.
-              onPick={(p) => (location.hash = `${tabHash(id, share, 'overview')}/overview/${p}`)}
-            />
-          </div>
-
-          <aside className="space-y-12">
-            <CrewPanel run={run} suggestions={suggestions} journal={journal} probes={probes} live={probeCurves} blocked={blocked} />
             <section aria-label="Parameters">
               <h2 className={sectionTitle}>Parameters</h2>
               <p className="mt-1 text-sm text-muted">{blocked ?? 'Changes apply at the next training step.'}</p>
-              <div className="mt-4 border-b border-rule">
+              <div className={`mt-4 border-b border-rule ${run.params.length > 1 ? 'grid md:grid-cols-2 md:gap-x-8' : 'max-w-sm'}`}>
                 {run.params.length === 0 && <Empty>This run didn’t register any parameters.</Empty>}
                 {run.params.map((p) => (
                   // Keyed by value: a confirmed change remounts the row, closing the editor.
@@ -339,9 +357,34 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
               </div>
             </section>
             {!share && (ended || run.status === 'disconnected') && run.params.length > 0 && <RerunPanel params={run.params} />}
+          </div>
+
+          <aside className="min-w-0">
+            <CrewPanel
+              run={run}
+              suggestions={suggestions}
+              journal={journal}
+              probes={probes}
+              live={probeCurves}
+              blocked={blocked}
+              experimentsHref={tabHash(id, share, 'experiments')}
+            />
           </aside>
         </div>
       )}
+
+      {tab === 'experiments' &&
+        (probes.length ? (
+          <ProbeRace
+            probes={probes}
+            live={probeCurves}
+            picked={probe}
+            // The picked experiment is in the URL (#/runs/7/experiments/12) so reload and shared links keep it.
+            onPick={(p) => (location.hash = `${tabHash(id, share, 'experiments')}/${p}`)}
+          />
+        ) : (
+          <Empty>No experiments yet. The Experimenter races the Doctor's fixes here when the run needs one.</Empty>
+        ))}
 
       {tab === 'share' && (
         <div className="max-w-xl">
@@ -367,7 +410,7 @@ export function RunPage({ id, user, share, tab: urlTab, probe }: { id: string; u
   )
 }
 
-type Tab = 'overview' | 'activity' | 'share'
+type Tab = 'overview' | 'experiments' | 'activity' | 'share'
 const tabHash = (id: string, share: string | undefined, t: Tab) => `#/${share ? 'share' : 'runs'}/${id}${t === 'overview' ? '' : `/${t}`}`
 
 /** Splits the run page so charts and controls aren't buried under the logs. Arrow keys, Home and End move between tabs. */
@@ -405,12 +448,18 @@ function Tabs({ value, onChange, tabs }: { value: Tab; onChange: (t: Tab) => voi
 }
 
 /** An instrument readout: a small label over a value; `big` ones are the numbers you glance at. */
-function Readout({ label, value, big }: { label: string; value: string; big?: boolean }) {
+function Readout({ label, value, big, href }: { label: string; value: string; big?: boolean; href?: string }) {
   return (
     <div className="min-w-0">
       <dt className="text-sm text-muted">{label}</dt>
       <dd className={big ? 'mt-1 font-display text-[44px] leading-none font-semibold tabular-nums' : 'mt-1 text-base font-medium'}>
-        {value}
+        {href ? (
+          <a href={href} className="underline decoration-rule underline-offset-4 hover:decoration-ink">
+            {value}
+          </a>
+        ) : (
+          value
+        )}
       </dd>
     </div>
   )

@@ -180,7 +180,7 @@ These are real, but less important. One line each so they aren't lost.
 - Findings 1, 8 and 9 weren't checked on a live Render or Postgres deployment.
 - The UI wasn't driven in a browser.
 - Read only lightly: the notebooks, `examples/agents/`, `docs/`, `web/src/pages/Projects.tsx` and `web/src/pages/Login.tsx`.
-- The planning directory named in CLAUDE.md (`/Users/varalikaagarwal/.../MarkdownFiles`) doesn't exist on this machine, so no plan was checked against.
+- The planning directory named in CLAUDE.md (`../MarkdownFiles`) doesn't exist on this machine, so no plan was checked against.
 
 ---
 

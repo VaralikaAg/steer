@@ -218,6 +218,9 @@ export type DashMsg =
   | { type: 'probe_metrics'; probe_id: number; branch: number; points: { step: number; name: string; value: number }[] }
   | { type: 'probe_result'; probe_id: number; step: number; branches?: ProbeBranch[]; winner?: number | null; error?: string }
 
+/** The project page's live socket: one of its runs connected or changed status. */
+export type ProjectMsg = { type: 'run'; run: { id: number; status: RunStatus; live: boolean } }
+
 /** A run's share link as listed to owners (the token itself is shown only once, on creation). */
 export interface ShareInfo {
   id: number

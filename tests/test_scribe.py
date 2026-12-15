@@ -90,6 +90,12 @@ def test_probe_result_journal_line(client, owner):
     assert run.said == [("journal", "step 4,200: tried lr 0.001 / 0.0003 against the current 0.1; "
                                     "0.0003 won, loss 75% lower than the current settings")]
 
+    run.said.clear()
+    branches[0].update(final_loss=18290.0, diverged=True)  # no "100% lower" against a blown-up baseline
+    asyncio.run(Scribe().probe({"step": 191, "branches": branches, "winner": 2}, run))
+    assert run.said == [("journal", "step 191: tried lr 0.001 / 0.0003 against the current 0.1; "
+                                    "0.0003 won with final loss 0.5, while the current settings diverged (1 diverged)")]
+
 
 def _finished_run(client, key):
     cm, run_ws, run_id = _connect(client, key)

@@ -19,7 +19,7 @@ function useHash() {
 }
 
 export default function App() {
-  // Routes: #/login, #/signup, #/projects, #/projects/:id, #/runs/:id[/:tab[/:probeId]], #/compare/:projectId/:runId,runId[/:metric],
+  // Routes: #/login, #/signup, #/projects, #/projects/:id[/ai], #/runs/:id[/:tab[/:probeId]], #/compare/:projectId/:runId,runId[/:metric],
   // #/share/:token[/:tab[/:probeId]] (no login)
   const [page, id, extra, sub] = useHash().replace(/^#\/?/, '').split('/')
   const [user, setUser] = useState<User>()
@@ -109,7 +109,7 @@ export default function App() {
         ) : page === 'runs' && id ? (
           <RunPage key={id} id={id} user={user} tab={extra} probe={sub} />
         ) : page === 'projects' && id ? (
-          <ProjectPage key={id} id={id} user={user} />
+          <ProjectPage key={id} id={id} user={user} section={extra} />
         ) : (
           <ProjectsPage />
         )}

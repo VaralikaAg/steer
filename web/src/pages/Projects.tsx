@@ -2,13 +2,14 @@ import { useState, type FormEvent } from 'react'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtTime, fmtUsd } from '../format'
 import type { Project } from '../types'
-import { btn, btnPrimary, btnQuiet, Empty, ErrorText, input, ledger, PageHeader, rowLink, td, th } from '../ui'
+import { btn, btnPrimary, btnQuiet, ErrorText, input, ledger, PageHeader, rowLink, td, th } from '../ui'
 
 export function ProjectsPage() {
   const projects = useApi<Project[]>('/api/projects')
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
   const [createError, setCreateError] = useState<string>()
+  const [demo, setDemo] = useState<{ busy?: boolean; error?: string }>({})
 
   const create = (e: FormEvent) => {
     e.preventDefault()
@@ -19,6 +20,14 @@ export function ProjectsPage() {
     )
   }
 
+  const startDemo = () => {
+    setDemo({ busy: true })
+    api<{ project_id: number }>('/api/demo', 'POST').then(
+      (d) => (location.hash = `#/projects/${d.project_id}`),
+      (err: Error) => setDemo({ error: err.message }),
+    )
+  }
+
   return (
     <div>
       <PageHeader
@@ -26,9 +35,14 @@ export function ProjectsPage() {
         title="Projects"
         aside={
           !creating && (
-            <button className={btnPrimary} onClick={() => setCreating(true)}>
-              New project
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button className={btnQuiet} onClick={startDemo} disabled={demo.busy}>
+                Try a demo run
+              </button>
+              <button className={btnPrimary} onClick={() => setCreating(true)}>
+                New project
+              </button>
+            </div>
           )
         }
       >
@@ -64,17 +78,26 @@ export function ProjectsPage() {
         </form>
       )}
 
-      <ErrorText>{projects.error}</ErrorText>
+      <ErrorText>{demo.error ?? projects.error}</ErrorText>
       <div className={ledger}>
         {projects.data?.length === 0 ? (
-          <Empty>
-            Create a project to get an API key for your training script.{' '}
+          <div className="py-8 text-center text-sm text-muted">
+            <p>Create a project to get an API key for your training script.</p>
+            <p className="mt-2">
+              New here? The demo starts a small run with a learning rate that's too high, so you can watch Steer
+              catch it and fix it in under a minute. Nothing to install.
+            </p>
             {!creating && (
-              <button className={`${btn} ml-2`} onClick={() => setCreating(true)}>
-                New project
-              </button>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                <button className={btnPrimary} onClick={startDemo} disabled={demo.busy}>
+                  {demo.busy ? 'Starting…' : 'Try a demo run'}
+                </button>
+                <button className={btn} onClick={() => setCreating(true)}>
+                  New project
+                </button>
+              </div>
             )}
-          </Empty>
+          </div>
         ) : (
           <table className="w-full">
             <thead>

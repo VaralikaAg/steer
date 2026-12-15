@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { attemptAt, type Attempt } from './attempts'
-import { fmtValue } from './format'
+import { fmtMetric } from './format'
 import { align, clippedRange, sample, smooth, type Curve } from './metrics'
 import { css, seriesColor, useTheme, useUplot } from './theme'
 
@@ -15,6 +15,7 @@ export interface Marker {
 
 /**
  * Draws a dashed signal line + label at each change, and a signal flag on the baseline where an experiment branched off.
+ * Every label sits in the rows along the top, so none lands on the curve (which often runs along the baseline).
  * Reads markers through a ref so updates only need a redraw.
  */
 function markersPlugin(markers: { current: Marker[] }, labels: boolean): uPlot.Plugin {
@@ -28,7 +29,6 @@ function markersPlugin(markers: { current: Marker[] }, labels: boolean): uPlot.P
         ctx.lineWidth = px
         ctx.setLineDash([3 * px, 3 * px])
         ctx.font = `500 ${11 * px}px 'Hanken Grotesk', system-ui, sans-serif`
-        const changes = markers.current.filter((m) => !m.probe)
         for (const m of markers.current.filter((m) => m.probe)) {
           const x = Math.round(u.valToPos(m.step, 'x', true))
           if (x < bbox.left || x > bbox.left + bbox.width) continue
@@ -43,22 +43,21 @@ function markersPlugin(markers: { current: Marker[] }, labels: boolean): uPlot.P
           ctx.lineTo(x + 8 * px, base - 12.5 * px)
           ctx.lineTo(x, base - 9 * px)
           ctx.fill()
-          if (labels) {
-            ctx.textAlign = 'left'
-            ctx.fillText(m.label, x + 11 * px, base - 8 * px)
-          }
         }
         ctx.setLineDash([3 * px, 3 * px])
         // Per label row, the spans already taken; a label that fits in none of the 3 rows is dropped (its line and the
         // hover readout remain), so nearby changes never print over each other.
         const taken: [number, number][][] = [[], [], []]
-        for (const m of changes.toSorted((a, b) => a.step - b.step)) {
+        // Changes first, so a change's label gets the top row and an experiment's goes under it.
+        for (const m of markers.current.toSorted((a, b) => Number(!!a.probe) - Number(!!b.probe) || a.step - b.step)) {
           const x = Math.round(u.valToPos(m.step, 'x', true))
           if (x < bbox.left || x > bbox.left + bbox.width) continue
-          ctx.beginPath()
-          ctx.moveTo(x, bbox.top)
-          ctx.lineTo(x, bbox.top + bbox.height)
-          ctx.stroke()
+          if (!m.probe) {
+            ctx.beginPath()
+            ctx.moveTo(x, bbox.top)
+            ctx.lineTo(x, bbox.top + bbox.height)
+            ctx.stroke()
+          }
           if (!labels) continue
           const rightHalf = x > bbox.left + bbox.width / 2
           const w = ctx.measureText(m.label).width
@@ -182,7 +181,7 @@ export function Chart({
           <span className="text-sm text-muted">
             {hover ? 'at' : 'latest,'} {stepText(shown.step)}
             <span className={`ml-2 font-display font-semibold text-ink tabular-nums ${labels ? 'text-xl' : 'text-lg'}`}>
-              {fmtValue(shown.value)}
+              {fmtMetric(shown.value)}
             </span>
           </span>
         )}

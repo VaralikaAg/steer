@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, useApi } from '../api'
 import { fmtMinutes, fmtTime, fmtUsd, fmtValue } from '../format'
-import type { ApiKey, Impact, Lesson, LlmKeys, Member, NewApiKey, ProjectInfo, Role, Run, User } from '../types'
+import type { ApiKey, Impact, Lesson, LlmKeys, Member, NewApiKey, ProjectInfo, ProjectMsg, Role, Run, User } from '../types'
 import {
   btn,
   btnPrimary,
@@ -11,18 +11,62 @@ import {
   ErrorText,
   input,
   ledger,
+  panel,
   PageHeader,
   rowLink,
   sectionTitle,
+  Segmented,
   Status,
   td,
   th,
 } from '../ui'
 
-export function ProjectPage({ id, user }: { id: string; user: User }) {
+export function ProjectPage({ id, user, section }: { id: string; user: User; section?: string }) {
   const project = useApi<ProjectInfo>(`/api/projects/${id}`)
   const runs = useApi<Run[]>(`/api/projects/${id}/runs`)
   const name = project.data?.name
+  const owner = project.data?.role === 'owner'
+  const [keysVersion, setKeysVersion] = useState(0) // a key made in the checklist remounts the keys list
+  // Read by the socket handler: a run arriving while the setup checklist shows opens it.
+  const waiting = useRef(false)
+  const { reload } = runs
+  useEffect(() => {
+    waiting.current = runs.data?.length === 0
+  }, [runs.data])
+
+  useEffect(() => {
+    let ws: WebSocket | undefined
+    let timer: number | undefined
+    let retries = 0
+    let disposed = false
+    const connect = () => {
+      ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/project/${id}`)
+      ws.onopen = () => {
+        if (retries) reload() // fill anything missed while the socket was down
+        retries = 0
+      }
+      ws.onmessage = (e) => {
+        const msg: ProjectMsg = JSON.parse(e.data)
+        if (msg.type !== 'run') return
+        if (waiting.current) location.hash = `#/runs/${msg.run.id}`
+        else reload()
+      }
+      ws.onclose = (e) => {
+        if (disposed || e.code === 4403) return // no access: the page's own requests show the error
+        timer = window.setTimeout(connect, Math.min(30_000, 1000 * 2 ** retries++))
+      }
+    }
+    connect()
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+      ws?.close()
+    }
+  }, [id, reload])
+
+  useEffect(() => {
+    if (section === 'ai' && owner) document.getElementById('ai-provider')?.scrollIntoView()
+  }, [section, owner])
   const [picked, setPicked] = useState<number[]>([])
   const toggle = (runId: number) =>
     setPicked((p) => (p.includes(runId) ? p.filter((x) => x !== runId) : p.length < MAX_COMPARE ? [...p, runId] : p))
@@ -42,9 +86,6 @@ export function ProjectPage({ id, user }: { id: string; user: User }) {
         <div className="flex items-center justify-between gap-4">
           <h2 className={sectionTitle}>Runs</h2>
           <div className="flex items-center gap-1">
-            <button className={btnQuiet} onClick={runs.reload}>
-              Refresh
-            </button>
             {(runs.data?.length ?? 0) > 1 && (
               <button
                 className={btn}
@@ -57,10 +98,11 @@ export function ProjectPage({ id, user }: { id: string; user: User }) {
             )}
           </div>
         </div>
+        {runs.data?.length === 0 ? (
+          <SetupChecklist projectId={id} owner={owner} onKey={() => setKeysVersion((v) => v + 1)} />
+        ) : (
         <div className={`${ledger} mt-3`}>
-          {runs.data?.length === 0 ? (
-            <Empty>No runs yet. Start a training script with one of this project's API keys.</Empty>
-          ) : (
+          {runs.data && (
             <table className="w-full">
               <thead>
                 <tr>
@@ -108,13 +150,14 @@ export function ProjectPage({ id, user }: { id: string; user: User }) {
             </table>
           )}
         </div>
+        )}
       </section>
 
       <LessonsSection projectId={id} />
 
       {project.data?.role === 'owner' && (
         <div className="mt-16 grid grid-cols-1 gap-16 lg:grid-cols-2 lg:gap-12">
-          <KeysSection projectId={id} />
+          <KeysSection key={keysVersion} projectId={id} />
           <MembersSection projectId={id} me={user} />
         </div>
       )}
@@ -245,6 +288,155 @@ function LessonsSection({ projectId }: { projectId: string }) {
         </ol>
       )}
     </section>
+  )
+}
+
+type Where = 'notebook' | 'terminal' | 'script'
+const WHERE: { value: Where; label: string }[] = [
+  { value: 'notebook', label: 'Colab / Kaggle' },
+  { value: 'terminal', label: 'Terminal' },
+  { value: 'script', label: 'Python script' },
+]
+
+// A loop that needs no GPU or data, so the first run shows up in seconds.
+const TOY_LOOP = `lr = steer.param("lr", 0.001, min=1e-5, max=0.5)  # change it live from the dashboard
+w = 5.0
+for step in range(3000):           # your training loop goes here
+    w -= lr.value * 2 * w          # one gradient step on loss = w²
+    steer.step(step, loss=w * w + random.random() * 0.01)
+    time.sleep(0.02)`
+
+function setupSnippet(where: Where, key: string): string {
+  const init = `steer.init(api_key="${key}", server="${location.origin}", run_name="first-run")`
+  if (where === 'terminal') {
+    return `pip install steer-ml
+
+# train.py
+import random, time
+import steer
+
+steer.init(run_name="first-run")   # reads STEER_API_KEY and STEER_SERVER
+${TOY_LOOP}
+
+# then run it:
+STEER_API_KEY=${key} STEER_SERVER=${location.origin} python train.py`
+  }
+  const code = `import random, time
+import steer
+
+${init}
+${TOY_LOOP}`
+  return where === 'notebook' ? `!pip install -q steer-ml\n\n${code}` : `# pip install steer-ml\n${code}`
+}
+
+/** Shown while a project has no runs: key, code, then a live wait that opens the run when it connects. */
+function SetupChecklist({ projectId, owner, onKey }: { projectId: string; owner: boolean; onKey: () => void }) {
+  const [key, setKey] = useState<string>()
+  const [where, setWhere] = useState<Where>('notebook')
+  const [error, setError] = useState<string>()
+  const [demoBusy, setDemoBusy] = useState(false)
+  const code = setupSnippet(where, key ?? 'sk_...')
+
+  const createKey = () => {
+    setError(undefined)
+    api<NewApiKey>(`/api/projects/${projectId}/keys`, 'POST').then(
+      (k) => {
+        setKey(k.key)
+        onKey()
+      },
+      (e: Error) => setError(e.message),
+    )
+  }
+  const demo = () => {
+    setError(undefined)
+    setDemoBusy(true)
+    api<{ project_id: number }>('/api/demo', 'POST').then(
+      // Same project: stay, the live socket opens the run when it connects.
+      (d) => {
+        if (String(d.project_id) !== projectId) location.hash = `#/projects/${d.project_id}`
+      },
+      (e: Error) => {
+        setDemoBusy(false)
+        setError(e.message)
+      },
+    )
+  }
+  const stepTitle = 'font-display text-lg font-semibold'
+  const num = 'grid size-7 shrink-0 place-items-center rounded-full border border-rule bg-paper text-sm font-semibold tabular-nums'
+
+  return (
+    <div className={`${panel} mt-3 p-4 sm:p-6`}>
+      <p className="text-muted">Get your first run on this page in three steps.</p>
+      <ol className="mt-5 space-y-7">
+        <li className="flex gap-3">
+          <span className={num}>1</span>
+          <div className="min-w-0 flex-1">
+            <h3 className={stepTitle}>Get an API key</h3>
+            {!owner ? (
+              <p className="mt-1 text-sm text-muted">Only a project owner can create keys. Ask an owner for one.</p>
+            ) : key ? (
+              <div className="mt-2">
+                <p className="text-sm">Copy it now. You won't see it again.</p>
+                <div className="mt-2 flex items-center gap-2 rounded-md border border-rule bg-paper py-1 pr-1 pl-3">
+                  <code className="min-w-0 flex-1 font-mono text-sm break-all">{key}</code>
+                  <CopyButton text={key} label="Copy key" />
+                </div>
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-sm text-muted">Your script uses it to report to this project.</p>
+                <button className={`${btnPrimary} mt-3`} onClick={createKey}>
+                  Create key
+                </button>
+              </>
+            )}
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span className={num}>2</span>
+          <div className="min-w-0 flex-1">
+            <h3 className={stepTitle}>Run this where you train</h3>
+            <div className="mt-2">
+              <Segmented label="Where you train" value={where} options={WHERE} onChange={setWhere} />
+            </div>
+            <pre className="mt-3 overflow-x-auto rounded-md border border-rule bg-paper px-4 py-3 font-mono text-[13px] leading-relaxed">
+              {code}
+            </pre>
+            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+              <CopyButton text={code} label="Copy code" />
+              <span className="text-sm text-muted">
+                In your own loop: <code className="font-mono">steer.init(model=model, optimizer=opt)</code> and{' '}
+                <code className="font-mono">steer.step(step, loss=loss)</code>.
+              </span>
+            </div>
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span className={num}>3</span>
+          <div className="min-w-0 flex-1">
+            <h3 className={stepTitle}>Watch it live</h3>
+            <p className="mt-1 flex items-center gap-2 text-sm" aria-live="polite">
+              <span className="relative flex size-2.5" aria-hidden>
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-sea opacity-60" />
+                <span className="relative inline-flex size-2.5 rounded-full bg-sea" />
+              </span>
+              Waiting for your first run… This page opens it as soon as it connects.
+            </p>
+          </div>
+        </li>
+      </ol>
+      <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-rule pt-4 text-sm">
+        <button className={btn} onClick={demo} disabled={demoBusy}>
+          {demoBusy ? 'Starting demo…' : 'Or try a demo run'}
+        </button>
+        {owner && (
+          <a href={`#/projects/${projectId}/ai`} className="text-muted underline decoration-rule underline-offset-4 hover:text-ink">
+            Optional: turn on the Doctor by adding an AI key
+          </a>
+        )}
+      </div>
+      <ErrorText>{error}</ErrorText>
+    </div>
   )
 }
 
@@ -379,7 +571,7 @@ function AiProviderSection({ projectId }: { projectId: string }) {
   }
 
   return (
-    <section className="mt-16">
+    <section id="ai-provider" className="mt-16 scroll-mt-6">
       <h2 className={sectionTitle}>AI provider</h2>
       <p className="mt-1 max-w-2xl text-sm text-muted">
         Use your own key for the Doctor and Scribe. Keys are tried in the order you add them, then the server's own key.

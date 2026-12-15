@@ -104,7 +104,14 @@ export function PageHeader({
       <div className="mx-auto max-w-[1200px] px-4 pt-[6.5rem] pb-9 sm:px-6 sm:pt-[7.5rem] sm:pb-11">
         {crumbs && <Crumbs items={crumbs} />}
         <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
-          <h1 className="min-w-0 font-display text-[36px] leading-[1.05] font-semibold break-words sm:text-[52px] xl:max-w-[36rem]">{title}</h1>
+          <h1
+            className={`min-w-0 font-display leading-[1.05] font-semibold break-words xl:max-w-[36rem] ${
+              // Long run names ("demo: learning rate too high") fit one line at xl instead of wrapping at 52px.
+              typeof title === 'string' && title.length > 20 ? 'text-[32px] sm:text-[40px]' : 'text-[36px] sm:text-[52px]'
+            }`}
+          >
+            {title}
+          </h1>
           {aside}
         </div>
         {children}
