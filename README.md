@@ -49,7 +49,7 @@ Reproduce it with `python benchmark/bench/run_benchmark.py --steer-repo .` (abou
 
 ## How it works
 
-![Architecture](docs/architecture.svg)
+![Architecture](docs/architecture.png)
 
 ## Run your own server
 
