@@ -6,7 +6,7 @@ all within limits you set.
 
 ![Steer demo](demo.gif)
 
-![Architecture](architecture.svg)
+![Architecture](architecture.png)
 
 ## Start here
 
