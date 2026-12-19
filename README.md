@@ -14,7 +14,7 @@
 | **Python SDK** | [`pip install steer-ml`](https://pypi.org/project/steer-ml/) (Python 3.10+) |
 | **Benchmark** | [100 broken runs, with and without Steer](benchmark/) |
 
-![Steer demo: live charts, a learning-rate change, then the Activity tab](docs/demo.gif)
+![Steer demo: a learning-rate spike is caught and paused, the Doctor diagnoses it, a probe race picks the fix, and the run recovers](docs/demo.gif)
 
 ## Try it in two minutes (hosted)
 
@@ -88,6 +88,8 @@ for step, batch in enumerate(loader):
     steer.step(step, loss=loss)    # safe point: apply changes, pause, checkpoint, guardrails, probes
 ```
 
+Already on Hugging Face Trainer, PyTorch Lightning or W&B? It's one callback or one line: see [docs/integrations.md](docs/integrations.md). For multi-GPU (DDP) runs, see [docs/big-models.md](docs/big-models.md).
+
 Once connected, the SDK prints the run's dashboard link (`steer: watch this run live at https://…/#/runs/12`). Training never waits on the server. If the server is unreachable, the SDK buffers and keeps retrying in the background. If the job gets SIGTERM (e.g. a Slurm time limit), the run is closed as crashed with that reason instead of being left "disconnected"; a SIGTERM handler your script already set still runs.
 
 ### Re-running with changes
@@ -123,7 +125,7 @@ Each attempt counts its steps from 0, and the chart draws one line per attempt. 
 | **Experimenter** | the Doctor proposing more than one fix | Probes the fixes: the current settings and each fix train for up to 100 steps from the same snapshot, then the run rewinds. The variant with the lowest mean loss over the second half of its branch wins and is applied through the policy. A branch counts as diverged if its loss goes non-finite, or if the mean of its last tenth is above 3× the mean of its first tenth. |
 | **Scribe** | changes, probe results, metrics, run end | Writes a plain-language journal. Turns each numeric param change into a **lesson** by comparing 100 loss points before and after. Writes a post-mortem at run end, using an LLM if one is configured and a template otherwise. |
 
-The Doctor needs an LLM key. Without one, it says it's off and the other agents still work.
+The Doctor needs an LLM key: the server's own, or one a project owner adds under **AI provider** on the project page ([docs/llm-keys.md](docs/llm-keys.md)). Without one, it says it's off and the other agents still work.
 
 ### Policy
 
